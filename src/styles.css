@@ -477,8 +477,13 @@ img { -webkit-user-drag: none; }
 .search { position: relative; }
 .search input { order: 2; }
 .search > span { order: 1; }
-.search .filter-count { order: 3; flex: none; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 16px; padding: 0 5px; border-radius: 999px; background: var(--bg-hover); color: var(--text-2); }
+.search .filter-count { order: 3; flex: none; display: inline-flex; align-items: center; gap: 3px; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 16px; padding: 0 5px; border-radius: 999px; background: var(--bg-hover); color: var(--text-2); }
+.search .filter-count[hidden] { display: none; }
+.search .filter-count .ico { width: 10px; height: 10px; color: currentColor; }
+.search .filter-count.is-ai { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.search .filter-count.is-ai-checked .ico { color: var(--accent); }
 .search .filter-count.is-empty { color: var(--bad); background: color-mix(in srgb, var(--bad) 14%, transparent); }
+.search.ai-on > .ico { color: var(--accent); }
 #pr-head .actions .search.has-query kbd, .search.has-query kbd { display: none; }
 .search kbd { order: 4; }
 .search.searching { border-color: var(--accent); }
