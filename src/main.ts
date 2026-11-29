@@ -2188,13 +2188,30 @@ function checkedPulls(): PullRequest[] {
   return [...state.checkedIds].map((id) => pullById(id)).filter((pull): pull is PullRequest => pull != null);
 }
 
+const BULK_BAR_CLEARANCE_PX = 24;
+let bulkBarInset = 0;
+
+new ResizeObserver(([entry]) => {
+  const height = entry?.borderBoxSize?.[0]?.blockSize ?? dom.bulkBar.offsetHeight;
+  const next = state.checkedIds.size > 0 && height > 0 ? Math.ceil(height) + BULK_BAR_CLEARANCE_PX : 0;
+  if (next === bulkBarInset) return;
+  const grew = next > bulkBarInset;
+  bulkBarInset = next;
+  virtualList.setBottomInset(next);
+  if (grew && state.selectedId != null) virtualList.scrollToKey(state.selectedId);
+}).observe(dom.bulkBar);
+
 function renderBulkBar(): void {
   const checked = checkedPulls();
   const hasSelection = checked.length > 0;
   syncMergeLabel(selectedPull());
   setVisibleWithMotion(dom.bulkBar, hasSelection);
   dom.list.classList.toggle('selecting', hasSelection);
-  if (!hasSelection) return;
+  if (!hasSelection) {
+    bulkBarInset = 0;
+    virtualList.setBottomInset(0);
+    return;
+  }
   const readyCount = checked.filter(isReady).length;
   dom.bulkCount.innerHTML = `<b>${checked.length}</b> selected${readyCount < checked.length ? ` · <span class="warn">${checked.length - readyCount} not ready</span>` : ''}`;
   dom.bulkMerge.disabled = checked.every((pull) => pull.isDraft || pull.mergeable === 'CONFLICTING');

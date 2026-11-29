@@ -24,6 +24,8 @@ export class VirtualList {
   /** Cached so renders and highlight moves never force a synchronous layout just to read geometry. */
   private viewportHeight = 0;
   private scrollTop = 0;
+  /** Extra scroll clearance at the bottom (e.g. while the floating bulk-action bar is open). */
+  private bottomInset = 0;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -67,15 +69,23 @@ export class VirtualList {
     return this.rows.findIndex((row) => row.key === key);
   }
 
+  setBottomInset(pixels: number): void {
+    const next = Math.max(0, Math.round(pixels));
+    if (next === this.bottomInset) return;
+    this.bottomInset = next;
+    this.renderedRange = '';
+    this.render();
+  }
+
   scrollToKey(key: string): void {
     const index = this.indexOf(key);
     if (index < 0) return;
     const top = this.offsets[index] ?? 0;
     const bottom = top + (this.rows[index]?.height ?? 0);
     const stickyOffset = 34;
-    const viewport = this.viewport();
+    const visibleHeight = Math.max(0, this.viewport() - this.bottomInset);
     if (top - stickyOffset < this.scrollTop) this.setScrollTop(Math.max(0, top - stickyOffset));
-    else if (bottom > this.scrollTop + viewport) this.setScrollTop(bottom - viewport);
+    else if (bottom > this.scrollTop + visibleHeight) this.setScrollTop(bottom - visibleHeight);
     this.render();
   }
 
@@ -138,7 +148,7 @@ export class VirtualList {
   }
 
   private setScrollTop(value: number): void {
-    const total = this.offsets.at(-1) ?? 0;
+    const total = (this.offsets.at(-1) ?? 0) + this.bottomInset;
     const clamped = Math.max(0, Math.min(value, Math.max(0, total - this.viewport())));
     if (Math.abs(clamped - this.scrollTop) < 0.5) return;
     this.scrollTop = clamped;
@@ -165,11 +175,11 @@ export class VirtualList {
     const total = this.offsets.at(-1) ?? 0;
     const start = this.findIndex(Math.max(0, this.scrollTop - OVERSCAN_PX));
     const end = Math.min(this.rows.length, this.findIndex(this.scrollTop + this.viewport() + OVERSCAN_PX) + 1);
-    const range = `${start}:${end}:${this.rows.length}`;
+    const range = `${start}:${end}:${this.rows.length}:${this.bottomInset}`;
     if (range === this.renderedRange) return;
     this.renderedRange = range;
     this.spacerTop.style.height = `${this.offsets[start] ?? 0}px`;
-    this.spacerBottom.style.height = `${Math.max(0, total - (this.offsets[end] ?? total))}px`;
+    this.spacerBottom.style.height = `${Math.max(0, total - (this.offsets[end] ?? total)) + this.bottomInset}px`;
     this.patchWindow(this.rows.slice(start, end).map((row) => row.render()));
   }
 
