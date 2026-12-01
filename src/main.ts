@@ -20,6 +20,7 @@ import type { FileGrouping, PromptFile } from './file-groups';
 import { NavHistory, type NavEntry, type NavSource } from './nav-history';
 import { DiffView, parseDiff, type DiffStyle, type ParsedFile } from './diffs';
 import { sanitizeHtml } from './sanitize';
+import { hydrateMermaid } from './mermaid';
 import { CommandRegistry, renderShortcut, type Command } from './commands';
 import { Layout, type LayoutPreset } from './layout';
 import { Lightbox, collectMedia } from './lightbox';
@@ -946,6 +947,7 @@ function renderThreads(section: HTMLElement, threads: ReviewThread[]): void {
   section.innerHTML = `<div class="conversation-head"><span>${open.length === 0 ? 'Review threads' : `Open threads <span class="thread-count">${open.length}</span>`}</span>${resolved > 0 ? `<button type="button" class="link-button" data-toggle-resolved>${showResolvedThreads ? 'Hide' : 'Show'} ${resolved} resolved</button>` : ''}</div>
     <div class="thread-list">${shown.length === 0 ? '<p class="muted thread-empty">All threads resolved.</p>' : shown.map(threadHtml).join('')}</div>`;
   clampLongComments(section);
+  void hydrateMermaid(section);
 }
 
 async function refreshThreads(pull: PullRequest, description: HTMLElement, token: number, isFresh = false): Promise<void> {
@@ -1134,6 +1136,7 @@ function renderConversation(container: Element, items: ConversationItem[]): void
   if (isFirstRender) list.classList.add('fade-in');
   preloadImages(imageUrlsInHtml(visible.map((item) => item.html).join('')));
   clampLongComments(list);
+  void hydrateMermaid(list);
 }
 
 const COMMENT_CLAMP_PX = 320;
@@ -1356,6 +1359,7 @@ function renderDetail(pull: PullRequest): void {
         const previousBody = previousDescription?.querySelector('.markdown');
         if (previousBody?.getAttribute('data-body') === html) adoptImages([previousBody], [target]);
         else target.classList.add('fade-in');
+        void hydrateMermaid(target);
       }
     },
     (error: unknown) => {
@@ -1973,7 +1977,10 @@ function refreshSelectedInPlace(pull: PullRequest): void {
     const target = dom.descPane.querySelector('.description .markdown');
     if (target != null) {
       const next = descriptionHtml(details.bodyHtml);
-      if (target.getAttribute('data-body') !== next) patchHtml(target, next);
+      if (target.getAttribute('data-body') !== next) {
+        patchHtml(target, next);
+        void hydrateMermaid(target);
+      }
     }
     const section = dom.descPane.querySelector('[data-conversation]');
     if (section != null) renderConversation(section, details.conversation);
@@ -3716,7 +3723,7 @@ dom.files.addEventListener('click', (event) => {
 
 document.getElementById('pr-body-split')?.addEventListener('click', (event) => {
   const target = event.target as HTMLElement;
-  const media = target.closest?.('.description img, .description video, .description a');
+  const media = target.closest?.('.description img, .description video, .description a, .description .mermaid-diagram');
   if (media instanceof HTMLElement && openMediaFrom(media instanceof HTMLAnchorElement ? (media.querySelector('img') ?? media) : media)) {
     event.preventDefault();
     return;

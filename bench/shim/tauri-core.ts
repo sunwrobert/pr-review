@@ -12,6 +12,13 @@ function mixedFiles(number: number): string {
   return [file(`src/feature-${number}.test.ts`, ["test('works', () => {", '  expect(1).toBe(1);', '});']), file('README.md', ['## Usage', 'Run it.']), file('bun.lock', ['"x": 1'])].join('');
 }
 const WITH_IMAGES = new URLSearchParams(location.search).has('images');
+const WITH_MERMAID = new URLSearchParams(location.search).has('mermaid');
+const MERMAID_HTML = `<div class="highlight highlight-source-mermaid notranslate"><pre class="notranslate"><span class="pl-k">flowchart</span> <span class="pl-c1">LR</span>
+  A[PR Opened] --&gt; B{Checks pass?}
+  B --&gt;|Yes| C[Ready]
+  B --&gt;|No| D[Fix with Devin]</pre></div><pre lang="mermaid"><code>sequenceDiagram
+  App-&gt;&gt;GitHub: GET /diff
+  GitHub--&gt;&gt;App: 304 Not Modified</code></pre>`;
 const IMAGE_HTML = (seed: number): string => `<p><img src="https://camo.githubusercontent.com/test-${seed}" alt="shot ${seed}" width="600" height="300" /></p>`;
 const pulls = (IS_DEMO ? DEMO_PULLS : generatePulls(COUNT)).map((pull) => (WITH_IMAGES ? { ...pull, author: { ...pull.author, avatarUrl: `https://avatars.githubusercontent.com/u/${pull.number % 7}?v=4` } } : pull));
 const outside: (typeof pulls)[number][] = [];
@@ -77,7 +84,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   pull_details: (args) => {
     const pull = byNumber.get(args.number as number) ?? pulls[0]!;
     const bodyHTML = IS_DEMO ? demoBody(pull) : generateBody(pull);
-    const fullBody = WITH_IMAGES ? `${IMAGE_HTML(pull.number)}${bodyHTML}${IMAGE_HTML(pull.number + 1)}` : bodyHTML;
+    const withImages = WITH_IMAGES ? `${IMAGE_HTML(pull.number)}${bodyHTML}${IMAGE_HTML(pull.number + 1)}` : bodyHTML;
+    const fullBody = WITH_MERMAID ? `${MERMAID_HTML}${withImages}` : withImages;
     const conv = IS_DEMO
       ? demoConversation(pull).data.repository.pullRequest
       : {

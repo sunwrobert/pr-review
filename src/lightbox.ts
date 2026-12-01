@@ -1,10 +1,11 @@
-export type MediaKind = 'image' | 'video' | 'html';
+export type MediaKind = 'image' | 'video' | 'html' | 'svg';
 
 export interface MediaItem {
   kind: MediaKind;
   url: string;
   label: string;
   source: HTMLElement;
+  svgHtml?: string;
 }
 
 const IMAGE_EXTENSIONS = /\.(png|jpe?g|gif|webp|avif|svg)(\?|#|$)/i;
@@ -33,11 +34,17 @@ export function collectMedia(root: HTMLElement): MediaItem[] {
   const items: MediaItem[] = [];
   const seen = new Set<string>();
   const add = (item: MediaItem): void => {
-    if (seen.has(item.url)) return;
-    seen.add(item.url);
+    const key = item.kind === 'svg' ? `svg:${items.length}` : item.url;
+    if (seen.has(key)) return;
+    seen.add(key);
     items.push(item);
   };
-  root.querySelectorAll<HTMLElement>('img, video, a[href]').forEach((element) => {
+  root.querySelectorAll<HTMLElement>('img, video, a[href], .mermaid-diagram').forEach((element) => {
+    if (element.classList.contains('mermaid-diagram')) {
+      const svg = element.querySelector('svg');
+      if (svg != null) add({ kind: 'svg', url: '', label: 'Mermaid diagram', source: element, svgHtml: svg.outerHTML });
+      return;
+    }
     if (element instanceof HTMLImageElement) {
       if (element.closest('.avatar, .byline') != null || !isHttps(element.src) || element.classList.contains('emoji')) return;
       const link = element.closest('a');
@@ -95,6 +102,7 @@ export class Lightbox {
   private zoomed = false;
   private fitMode: FitMode = localStorage.getItem(FIT_MODE_KEY) === 'whole' ? 'whole' : 'readable';
   private readonly fitButton: HTMLButtonElement;
+  private readonly openButton: HTMLButtonElement;
 
   constructor(private readonly openExternal: (url: string) => void) {
     this.dialog = document.createElement('dialog');
@@ -108,6 +116,7 @@ export class Lightbox {
     this.caption = this.dialog.querySelector('.lb-caption') as HTMLElement;
     this.counter = this.dialog.querySelector('.lb-counter') as HTMLElement;
     this.fitButton = this.dialog.querySelector('.lb-fit') as HTMLButtonElement;
+    this.openButton = this.dialog.querySelector('.lb-open') as HTMLButtonElement;
     this.fitButton.addEventListener('click', () => this.toggleFitMode());
     this.renderFitButton();
     this.dialog.querySelector('.lb-close')?.addEventListener('click', () => this.close());
@@ -182,7 +191,7 @@ export class Lightbox {
 
   private openCurrent(): void {
     const item = this.items[this.index];
-    if (item != null) this.openExternal(item.url);
+    if (item != null && item.url !== '') this.openExternal(item.url);
   }
 
   /** Remembered across opens and restarts: some people want the whole screenshot, some want it readable. */
@@ -229,6 +238,8 @@ export class Lightbox {
     previous?.style.removeProperty('height');
     this.counter.textContent = `${this.index + 1} / ${this.items.length}`;
     this.caption.textContent = item.label;
+    this.openButton.hidden = item.url === '';
+    this.fitButton.hidden = item.kind !== 'image';
     this.dialog.classList.toggle('single', this.items.length < 2);
     this.stage.replaceChildren(this.createView(item));
     this.stage.scrollTop = 0;
@@ -264,6 +275,12 @@ export class Lightbox {
         frame.setAttribute('referrerpolicy', 'no-referrer');
         frame.title = item.label;
         return frame;
+      }
+      case 'svg': {
+        const box = document.createElement('div');
+        box.className = 'lb-diagram';
+        box.innerHTML = item.svgHtml ?? '';
+        return box;
       }
       default:
         return item.kind satisfies never;
