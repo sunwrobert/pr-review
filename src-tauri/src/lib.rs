@@ -101,7 +101,9 @@ fn gh_binary() -> &'static str {
 const GH_MAX_CONCURRENT: usize = 12;
 const GH_RETRY_DELAYS_MS: [u64; 3] = [400, 1_200, 3_000];
 const GITHUB_API: &str = "https://api.github.com";
-const GITHUB_TIMEOUT_SECS: u64 = 40;
+const GITHUB_TIMEOUT_SECS: u64 = 25;
+const GITHUB_CONNECT_TIMEOUT_SECS: u64 = 10;
+const GH_TOKEN_TIMEOUT_SECS: u64 = 10;
 
 /// Loopback-only API override for the offline `net_bench` harness; ignores non-loopback values so tokens never leak.
 fn github_api_base() -> &'static str {
@@ -127,12 +129,17 @@ async fn github_token() -> Result<String, String> {
     if let Some(token) = cached.as_ref() {
         return Ok(token.clone());
     }
-    let output = Command::new(gh_binary())
-        .args(["auth", "token"])
-        .env("GH_PROMPT_DISABLED", "1")
-        .output()
-        .await
-        .map_err(|error| format!("could not run gh: {error}"))?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(GH_TOKEN_TIMEOUT_SECS),
+        Command::new(gh_binary())
+            .args(["auth", "token"])
+            .env("GH_PROMPT_DISABLED", "1")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("`gh auth token` timed out after {GH_TOKEN_TIMEOUT_SECS}s"))?
+    .map_err(|error| format!("could not run gh: {error}"))?;
     let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() || token.is_empty() || token.contains(char::is_whitespace) {
         return Err("GitHub sign-in missing; run `gh auth login`".to_string());
@@ -145,16 +152,56 @@ async fn forget_github_token() {
     *GITHUB_TOKEN.lock().await = None;
 }
 
-fn github_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(GITHUB_TIMEOUT_SECS))
-            .user_agent(concat!("pr-review/", env!("CARGO_PKG_VERSION")))
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
-            .build()
-            .expect("github client")
-    })
+static GITHUB_CLIENT: std::sync::RwLock<Option<reqwest::Client>> = std::sync::RwLock::new(None);
+
+/// Builds an HTTP/2 client configured with aggressive keepalives so half-open sockets after macOS sleep fail fast.
+fn build_github_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(GITHUB_CONNECT_TIMEOUT_SECS))
+        .timeout(std::time::Duration::from_secs(GITHUB_TIMEOUT_SECS))
+        .tcp_keepalive(std::time::Duration::from_secs(20))
+        .http2_keep_alive_interval(std::time::Duration::from_secs(15))
+        .http2_keep_alive_timeout(std::time::Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .pool_idle_timeout(std::time::Duration::from_secs(45))
+        .user_agent(concat!("pr-review/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("github client")
+}
+
+fn github_client() -> reqwest::Client {
+    if let Ok(guard) = GITHUB_CLIENT.read() {
+        if let Some(client) = guard.as_ref() {
+            return client.clone();
+        }
+    }
+    let client = build_github_client();
+    if let Ok(mut guard) = GITHUB_CLIENT.write() {
+        *guard = Some(client.clone());
+    }
+    client
+}
+
+/// Discards the pooled HTTP/2 client so retries and wake-from-sleep reconnects open fresh sockets instead of reusing zombie ones.
+fn reset_github_client() {
+    let fresh = build_github_client();
+    if let Ok(mut guard) = GITHUB_CLIENT.write() {
+        *guard = Some(fresh);
+    }
+}
+
+/// Explicit soft-reconnect: drops stale HTTP/2 connections, cached token, ETag and ruleset caches without restarting the app.
+#[tauri::command]
+async fn reset_connections() -> Result<(), String> {
+    reset_github_client();
+    forget_github_token().await;
+    if let Some(cache) = ETAG_CACHE.lock().await.as_mut() {
+        cache.clear();
+    }
+    if let Some(cache) = RULES_CACHE.lock().await.as_mut() {
+        cache.clear();
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -233,6 +280,16 @@ async fn github_response(method: Method, path: &str, body: Option<serde_json::Va
                 forget_github_token().await;
                 refreshed_token = true;
             }
+            Err(GithubError::Transport(message)) if is_read && attempt < GH_RETRY_DELAYS_MS.len() => {
+                eprintln!("[github] {path} transport error -> {message}, resetting connection pool and retrying");
+                reset_github_client();
+                tokio::time::sleep(std::time::Duration::from_millis(GH_RETRY_DELAYS_MS[attempt])).await;
+                attempt += 1;
+            }
+            Err(GithubError::Transport(message)) => {
+                reset_github_client();
+                return Err(message);
+            }
             Err(GithubError::Retryable(message)) if is_read && attempt < GH_RETRY_DELAYS_MS.len() => {
                 eprintln!("[github] {path} -> {message}, retrying");
                 tokio::time::sleep(std::time::Duration::from_millis(GH_RETRY_DELAYS_MS[attempt])).await;
@@ -246,6 +303,7 @@ async fn github_response(method: Method, path: &str, body: Option<serde_json::Va
 
 enum GithubError {
     Unauthorized,
+    Transport(String),
     Retryable(String),
     Fatal(String),
 }
@@ -254,7 +312,7 @@ impl GithubError {
     fn into_message(self) -> String {
         match self {
             GithubError::Unauthorized => "GitHub sign-in expired; run `gh auth login`".to_string(),
-            GithubError::Retryable(message) | GithubError::Fatal(message) => message,
+            GithubError::Transport(message) | GithubError::Retryable(message) | GithubError::Fatal(message) => message,
         }
     }
 }
@@ -269,11 +327,12 @@ async fn github_once(method: Method, path: &str, body: Option<&serde_json::Value
     } else {
         None
     };
+    let client = github_client();
     let builder = match method {
-        Method::Get => github_client().get(&url),
-        Method::Post => github_client().post(&url),
-        Method::Put => github_client().put(&url),
-        Method::Patch => github_client().patch(&url),
+        Method::Get => client.get(&url),
+        Method::Post => client.post(&url),
+        Method::Put => client.put(&url),
+        Method::Patch => client.patch(&url),
     };
     let mut request = builder
         .bearer_auth(token)
@@ -286,9 +345,9 @@ async fn github_once(method: Method, path: &str, body: Option<&serde_json::Value
         request = request.header("Content-Type", "application/json").body(body.to_string());
     }
     let response = request.send().await.map_err(|error| {
-        let is_transient = error.is_timeout() || error.is_connect() || error.is_request();
+        let is_fatal_local = error.is_builder() || error.is_redirect();
         let message = error.without_url().to_string();
-        if is_transient { GithubError::Retryable(message) } else { GithubError::Fatal(message) }
+        if is_fatal_local { GithubError::Fatal(message) } else { GithubError::Transport(message) }
     })?;
     let status = response.status();
     if status.as_u16() == 304 {
@@ -302,7 +361,7 @@ async fn github_once(method: Method, path: &str, body: Option<&serde_json::Value
     }
     let etag = response.headers().get("etag").and_then(|value| value.to_str().ok()).map(str::to_string);
     let link = response.headers().get("link").and_then(|value| value.to_str().ok()).map(str::to_string);
-    let text = response.text().await.map_err(|error| GithubError::Retryable(error.without_url().to_string()))?;
+    let text = response.text().await.map_err(|error| GithubError::Transport(error.without_url().to_string()))?;
     if status.is_success() {
         if trimmed_path == "graphql" {
             if let Some(message) = graphql_errors_only(&text) {
@@ -1572,14 +1631,23 @@ async fn group_files(request: String) -> Result<String, String> {
 /// Grouping reads a whole diff, so it gets a longer timeout than the 30 s readiness client.
 fn grouping_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| reqwest::Client::builder().timeout(std::time::Duration::from_secs(90)).build().expect("http client"))
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(90))
+            .tcp_keepalive(std::time::Duration::from_secs(20))
+            .build()
+            .expect("http client")
+    })
 }
 
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))
+            .tcp_keepalive(std::time::Duration::from_secs(20))
             .build()
             .expect("http client")
     })
@@ -1628,7 +1696,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![queue, pull, pull_details, pull_excerpts, stack_neighbors, viewer, comment, message_devin, threads, dequeue, set_thread_resolved, reply_to_thread, merge_queue, merge_states, merge_status_poll, failing_checks, conversation, body, diff, approve, merge, close, open_in_browser, review_context, readiness_available, readiness, group_files])
+        .invoke_handler(tauri::generate_handler![queue, pull, pull_details, pull_excerpts, stack_neighbors, viewer, comment, message_devin, threads, dequeue, set_thread_resolved, reply_to_thread, merge_queue, merge_states, merge_status_poll, failing_checks, conversation, body, diff, approve, merge, close, open_in_browser, review_context, readiness_available, readiness, group_files, reset_connections])
         .run(tauri::generate_context!())
         .expect("error while running PR Review");
 }
@@ -1753,6 +1821,18 @@ mod tests {
         assert!(!excerpt.contains("hidden comment"));
         assert!(!excerpt.contains("const x = 1"));
         assert!(!excerpt.contains("https://"));
+    }
+
+    #[tokio::test]
+    async fn reset_connections_clears_caches_and_rebuilds_client() {
+        {
+            let mut guard = super::ETAG_CACHE.lock().await;
+            let cache = guard.get_or_insert_with(std::collections::HashMap::new);
+            etag_store(cache, "test-k".to_string(), "\"e1\"".to_string(), "body".to_string(), None);
+        }
+        assert!(super::reset_connections().await.is_ok());
+        assert!(super::ETAG_CACHE.lock().await.as_ref().is_none_or(std::collections::HashMap::is_empty));
+        let _client = super::github_client();
     }
 
     #[test]

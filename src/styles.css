@@ -485,6 +485,8 @@ img { -webkit-user-drag: none; }
 .refresh-button.spinning { color: var(--accent); }
 .refresh-button.spinning svg { animation: spin .7s linear infinite; will-change: transform; transform-origin: 50% 50%; }
 .refresh-status { color: var(--text-4); font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.refresh-status.is-error { color: var(--wait); font-weight: 500; cursor: pointer; }
+.refresh-status.is-error:hover { text-decoration: underline; }
 #list-pane.narrow .refresh-status { display: none; }
 
 .search { position: relative; }

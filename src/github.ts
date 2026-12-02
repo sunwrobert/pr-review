@@ -253,8 +253,21 @@ export function fetchDiff(pull: PullRequest): Promise<string> {
 let viewerLogin: Promise<string | null> | null = null;
 
 export function fetchViewerLogin(): Promise<string | null> {
-  viewerLogin ??= invoke<string>('viewer').then((login) => (login === '' ? null : login)).catch(() => null);
-  return viewerLogin;
+  if (viewerLogin != null) return viewerLogin;
+  const pending = invoke<string>('viewer')
+    .then((login) => {
+      if (login === '') {
+        viewerLogin = null;
+        return null;
+      }
+      return login;
+    })
+    .catch(() => {
+      viewerLogin = null;
+      return null;
+    });
+  viewerLogin = pending;
+  return pending;
 }
 
 export function commentOnPull(pull: PullRequest, body: string): Promise<string> {
@@ -286,9 +299,20 @@ export function usesMergeQueue(pull: PullRequest, base = pull.baseRefName): Prom
   if (cached != null) return cached;
   const pending = invoke<string>('merge_queue', { repo: pull.repository.nameWithOwner, base })
     .then((raw) => (JSON.parse(raw) as MergeQueueResponse).data?.repository?.mergeQueue != null)
-    .catch(() => false);
+    .catch(() => {
+      // Never poison the cache with `false` when offline or during a flaky reconnect.
+      mergeQueueCache.delete(key);
+      return false;
+    });
   mergeQueueCache.set(key, pending);
   return pending;
+}
+
+/** Drops stale HTTP/2 sockets, cached GitHub token, and failed lookup caches so the app recovers cleanly without restart. */
+export async function resetConnections(): Promise<void> {
+  mergeQueueCache.clear();
+  viewerLogin = null;
+  await invoke<void>('reset_connections').catch(() => undefined);
 }
 
 export function dequeuePull(pull: PullRequest): Promise<string> {

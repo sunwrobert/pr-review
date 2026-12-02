@@ -164,6 +164,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     return 'dequeued';
   },
   open_in_browser: (args) => { (window as unknown as { __opened: string[] }).__opened = [...((window as unknown as { __opened?: string[] }).__opened ?? []), String(args.url)]; return undefined; },
+  reset_connections: () => undefined,
 };
 
 export async function invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {

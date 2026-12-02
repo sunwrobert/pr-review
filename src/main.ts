@@ -12,7 +12,7 @@ import { buildAgentPrompt, isConflicted, isFailing, isTriageCandidate, needsAtte
 import { applyThemeColors, SYSTEM_THEME_ID, THEMES, themeById, type AppTheme } from './themes';
 import { ThemePicker } from './theme-picker';
 import './styles.css';
-import { approvePull, dequeuePull, closePull, commentOnPull, messageDevinSession, fetchViewerLogin, usesMergeQueue, fetchBodyExcerpts, fetchDiff, fetchMergeStates, fetchPull, fetchQueue, fetchStackNeighbors, pollMergeStatuses, type MergeState, type MergeStateUpdate, mergePull, openInBrowser, type MergeMethod, type PullRequest, type QueueKind } from './github';
+import { approvePull, dequeuePull, closePull, commentOnPull, messageDevinSession, fetchViewerLogin, resetConnections, usesMergeQueue, fetchBodyExcerpts, fetchDiff, fetchMergeStates, fetchPull, fetchQueue, fetchStackNeighbors, pollMergeStatuses, type MergeState, type MergeStateUpdate, mergePull, openInBrowser, type MergeMethod, type PullRequest, type QueueKind } from './github';
 import { highlightTitleHtml, localMatchStrength, parseFilterQuery, passesHardConstraints, type FilterQuery } from './filter-query';
 import { diffCacheKey, invalidatePullDetails, loadPullDetails } from './pull-details';
 import { GroupedReview } from './grouped-review';
@@ -1925,21 +1925,46 @@ function restoreSavedQueues(): void {
 }
 
 const inFlight = new Map<QueueKind, Promise<void>>();
+const refreshGeneration = new Map<QueueKind, number>();
 const lastFetchedAt = new Map<QueueKind, number>();
+const lastRefreshError = new Map<QueueKind, string>();
 const MIN_REFRESH_GAP_MS = 20_000;
+const QUEUE_HARD_TIMEOUT_MS = 35_000;
+const WAKE_JUMP_MS = 25_000;
+let isReconnecting = false;
+let lastTickerAt = Date.now();
 
 let refreshTicker: number | undefined;
 
 function renderRefreshStatus(): void {
   const status = document.getElementById('refresh-status');
   const button = document.getElementById('refresh-button');
-  const isLoading = inFlight.has(state.kind);
+  const isOffline = navigator.onLine === false;
+  const isLoading = inFlight.has(state.kind) || isReconnecting;
+  const failedMessage = lastRefreshError.get(state.kind);
   button?.classList.toggle('spinning', isLoading);
   document.getElementById('list-pane')?.classList.toggle('loading', isLoading);
   status?.classList.toggle('active', isLoading);
+  status?.classList.toggle('is-error', !isLoading && (isOffline || failedMessage != null));
   if (status == null) return;
+  if (isOffline) {
+    status.textContent = 'Offline';
+    status.title = 'No network connection · will reconnect automatically when back online';
+    return;
+  }
+  if (isReconnecting) {
+    status.textContent = 'Reconnecting…';
+    status.title = 'Resetting connection pool and syncing with GitHub…';
+    return;
+  }
   if (isLoading) {
     status.textContent = 'Refreshing…';
+    status.title = 'Refreshing… click or press R again to reset connection';
+    return;
+  }
+  if (failedMessage != null) {
+    status.textContent = 'Disconnected · retry';
+    status.title = `Last refresh failed: ${failedMessage} · click or press ⌘⇧R to reconnect`;
     return;
   }
   const at = lastFetchedAt.get(state.kind);
@@ -1952,6 +1977,52 @@ function renderRefreshStatus(): void {
   const seconds = Math.round((Date.now() - at) / 1000);
   status.textContent = seconds < 10 ? 'Just now' : seconds < 60 ? `${seconds}s ago` : `${Math.round(seconds / 60)}m ago`;
   status.title = `Last refreshed ${new Date(at).toLocaleTimeString()}`;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        window.clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function reconnectAndRefresh(reason?: string): Promise<void> {
+  if (navigator.onLine === false) {
+    renderRefreshStatus();
+    toast('Offline — waiting for network', true);
+    return;
+  }
+  isReconnecting = true;
+  // Invalidate any wedged in-flight refresh across all tabs so fresh requests take over cleanly.
+  (['mine', 'review', 'involved'] satisfies QueueKind[]).forEach((kind) => {
+    refreshGeneration.set(kind, (refreshGeneration.get(kind) ?? 0) + 1);
+    inFlight.delete(kind);
+    lastRefreshError.delete(kind);
+  });
+  renderRefreshStatus();
+  if (reason != null) toast(`${reason} · reconnecting to GitHub…`);
+  await resetConnections();
+  isReconnecting = false;
+  if (viewer == null) {
+    void fetchViewerLogin().then((login) => {
+      viewer = login;
+      const pull = selectedPull();
+      if (pull != null) renderDetailMeta(pull);
+      renderBulkBar();
+    });
+  }
+  const active = state.kind;
+  await refresh(active, true);
+  (['mine', 'review', 'involved'] satisfies QueueKind[]).filter((kind) => kind !== active).forEach((kind) => void refresh(kind, true));
 }
 
 function summarizeChange(before: PullRequest[], after: PullRequest[]): string {
@@ -1973,8 +2044,9 @@ function manualRefresh(): void {
   const before = queueCache.get(state.kind) ?? [];
   const kind = state.kind;
   const started = Date.now();
-  if (inFlight.has(kind)) {
-    toast('Already refreshing…');
+  // Pressing R while stuck or after a failed refresh resets the HTTP pool instead of refusing with "Already refreshing".
+  if (inFlight.has(kind) || lastRefreshError.has(kind)) {
+    void reconnectAndRefresh('Resetting connection');
     return;
   }
   toast('Refreshing pull requests…');
@@ -2034,11 +2106,20 @@ function loadBodyExcerpts(pulls: readonly PullRequest[]): void {
 const lastMergeStatesPass = new Map<QueueKind, Promise<void>>();
 
 function refresh(kind: QueueKind, isForced = false): Promise<void> {
+  if (navigator.onLine === false) {
+    renderRefreshStatus();
+    return Promise.resolve();
+  }
   const running = inFlight.get(kind);
   if (running != null) return running;
   if (!isForced && Date.now() - (lastFetchedAt.get(kind) ?? 0) < MIN_REFRESH_GAP_MS) return Promise.resolve();
-  const pending = fetchQueue(kind)
+  const generation = (refreshGeneration.get(kind) ?? 0) + 1;
+  refreshGeneration.set(kind, generation);
+  const isCurrent = (): boolean => refreshGeneration.get(kind) === generation;
+  const pending = withTimeout(fetchQueue(kind), QUEUE_HARD_TIMEOUT_MS, `timed out after ${QUEUE_HARD_TIMEOUT_MS / 1000}s`)
     .then((pulls) => {
+      if (!isCurrent()) return;
+      lastRefreshError.delete(kind);
       lastFetchedAt.set(kind, Date.now());
       const merged = pulls.map((pull) => {
         const withState = mergeStateCache.has(pull.id) && mergeStateCache.get(pull.id)?.updatedAt === pull.updatedAt ? { ...pull, ...mergeStateCache.get(pull.id)?.state } : pull;
@@ -2055,20 +2136,23 @@ function refresh(kind: QueueKind, isForced = false): Promise<void> {
       const mergePass = loadMergeStates(merged)
         .catch((error: unknown) => console.warn('merge states failed', errorMessage(error)))
         .finally(() => {
-          if (kind === state.kind) loadBodyExcerpts(queueCache.get(kind) ?? merged);
+          if (kind === state.kind && isCurrent()) loadBodyExcerpts(queueCache.get(kind) ?? merged);
         });
       lastMergeStatesPass.set(kind, mergePass);
     })
     .catch((error: unknown) => {
+      if (!isCurrent()) return;
+      const summary = errorMessage(error).split('\n')[0] ?? 'request failed';
+      lastRefreshError.set(kind, summary);
       if (kind !== state.kind) return;
-      toast(`GitHub: ${errorMessage(error).split('\n')[0]}`, true);
+      toast(`GitHub: ${summary} · press R to reconnect`, true);
       if (state.pulls.length === 0) {
         clearBootSkeletons();
         dom.empty.textContent = `Could not load: ${errorMessage(error)}`;
       }
     })
     .finally(() => {
-      inFlight.delete(kind);
+      if (isCurrent()) inFlight.delete(kind);
       renderRefreshStatus();
     });
   inFlight.set(kind, pending);
@@ -3662,7 +3746,8 @@ const COMMANDS: Command[] = [
   { id: 'help', section: 'General', title: 'Keyboard shortcuts', keys: ['?', '⌘/'], run: openHelp },
   { id: 'find', allowWhileTyping: true, section: 'General', title: 'Find in this PR (description, conversation and diff)', aliases: 'search text body diff code', keys: ['⌘f'], run: openFind, isEnabled: hasPull },
   { id: 'filter', section: 'General', title: 'Filter pull requests', keys: ['/'], run: () => { dom.filter.focus(); dom.filter.select(); const box = dom.filter.closest<HTMLElement>('.search'); if (box != null) flash(box); } },
-  { id: 'refresh', allowWhileTyping: true, section: 'General', title: 'Refresh', keys: ['r', '⌘r'], run: manualRefresh },
+  { id: 'refresh', allowWhileTyping: true, section: 'General', title: 'Refresh (press again while loading to reset connection)', keys: ['r', '⌘r'], run: manualRefresh },
+  { id: 'reconnect', allowWhileTyping: true, section: 'General', title: 'Reconnect to GitHub (reset connection pool and reload)', aliases: 'network offline wake reset stuck socket', keys: ['⌘⇧r'], run: () => void reconnectAndRefresh('Manual reconnect') },
 
   { id: 'smart-all', section: 'Filter', title: 'Show all', aliases: 'clear filter', keys: ['⌥0'], run: () => setSmartFilter('all') },
   { id: 'smart-ready', section: 'Filter', title: 'Show ready to merge', aliases: 'green approved mergeable', keys: ['⌥1'], run: () => setSmartFilter('ready') },
@@ -3890,6 +3975,9 @@ syncNavButtons();
 element('open-help').addEventListener('click', openHelp);
 element('open-github').addEventListener('click', openSelectedOnGitHub);
 element('refresh-button').addEventListener('click', manualRefresh);
+element('refresh-status').addEventListener('click', () => {
+  if (lastRefreshError.has(state.kind) || inFlight.has(state.kind)) void reconnectAndRefresh('Reconnecting');
+});
 element('open-triage').addEventListener('click', openTriage);
 wireFindBar();
 element('pasted-order').addEventListener('click', (event) => {
@@ -3910,7 +3998,17 @@ document.querySelectorAll<HTMLElement>('.h-scroll').forEach(attachScrollFade);
 animateDialogCancel();
 watchKbdGlyphs();
 element('theme-button').addEventListener('click', openThemePicker);
-refreshTicker = window.setInterval(renderRefreshStatus, 5_000);
+refreshTicker = window.setInterval(() => {
+  const now = Date.now();
+  const jumped = now - lastTickerAt > WAKE_JUMP_MS;
+  lastTickerAt = now;
+  if (jumped) {
+    // Wall clock jumped >25s on a 5s timer -> Mac woke from sleep; drop half-open HTTP/2 sockets proactively.
+    void reconnectAndRefresh();
+    return;
+  }
+  renderRefreshStatus();
+}, 5_000);
 void refreshTicker;
 dom.crumbs.addEventListener('click', (event) => {
   if (!(event.target as HTMLElement).closest('.pr-link')) return;
@@ -3954,7 +4052,17 @@ dom.closeDialog.addEventListener('keydown', (event) => {
 syncPaneButtons();
 dom.approve.addEventListener('click', () => void approveSelected());
 dom.merge.addEventListener('click', () => void (state.checkedIds.size > 0 ? bulkMerge() : mergeSelected()));
-window.addEventListener('focus', () => void refresh(state.kind));
+window.addEventListener('focus', () => {
+  if (lastRefreshError.has(state.kind)) void reconnectAndRefresh();
+  else void refresh(state.kind);
+});
+window.addEventListener('online', () => void reconnectAndRefresh('Back online'));
+window.addEventListener('offline', () => renderRefreshStatus());
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (lastRefreshError.has(state.kind)) void reconnectAndRefresh();
+  else void refresh(state.kind);
+});
 window.setInterval(() => {
   if (document.visibilityState === 'visible') void refresh(state.kind);
 }, QUEUE_REFRESH_MS);
