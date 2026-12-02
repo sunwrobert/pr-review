@@ -53,6 +53,8 @@ const ETAG_MAX_BODY_BYTES: usize = 2_000_000;
 
 const MAX_MERGE_STATE_IDS: usize = 25;
 const MAX_CHECK_TARGETS: usize = 25;
+const MAX_EXCERPT_IDS: usize = 50;
+const BODY_EXCERPT_CHARS: usize = 380;
 const RULES_CACHE_TTL_SECS: u64 = 300;
 /// 100 is GitHub's max for search; it adds only ~1 s per page versus 50 and halves page count for large queues.
 const QUEUE_PAGE_SIZE: usize = 100;
@@ -967,6 +969,120 @@ async fn reply_to_thread(thread_id: String, body: String) -> Result<String, Stri
     graphql_mutation(query, serde_json::json!({ "id": thread_id, "body": body })).await
 }
 
+/// Strips markdown/HTML boilerplate from a PR body into a compact plain-text summary for local and Jev search.
+fn extract_body_excerpt(body: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(max_chars.min(body.len()));
+    let mut in_fence = false;
+    let mut in_comment = false;
+    let mut last_space = true;
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() || trimmed.starts_with("| ---") || trimmed.starts_with("|---") {
+            continue;
+        }
+        let mut line = trimmed.to_string();
+        loop {
+            if in_comment {
+                if let Some(end) = line.find("-->") {
+                    line = line[end + 3..].to_string();
+                    in_comment = false;
+                } else {
+                    line.clear();
+                    break;
+                }
+            } else if let Some(start) = line.find("<!--") {
+                if let Some(end) = line[start + 4..].find("-->") {
+                    line.replace_range(start..start + 4 + end + 3, " ");
+                } else {
+                    line.truncate(start);
+                    in_comment = true;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        // Strip HTML tags and markdown link/image URLs while keeping readable link text.
+        let mut plain = String::with_capacity(line.len());
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                if let Some(close) = line[i..].find('>') {
+                    i += close + 1;
+                    plain.push(' ');
+                    continue;
+                }
+            }
+            if bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                if let Some(mid) = line[i + 2..].find("](") {
+                    if let Some(end) = line[i + 2 + mid + 2..].find(')') {
+                        i = i + 2 + mid + 2 + end + 1;
+                        plain.push(' ');
+                        continue;
+                    }
+                }
+            }
+            if bytes[i] == b'[' {
+                if let Some(mid) = line[i + 1..].find("](") {
+                    if let Some(end) = line[i + 1 + mid + 2..].find(')') {
+                        plain.push_str(&line[i + 1..i + 1 + mid]);
+                        i = i + 1 + mid + 2 + end + 1;
+                        continue;
+                    }
+                }
+            }
+            let ch = line[i..].chars().next().unwrap();
+            plain.push(ch);
+            i += ch.len_utf8();
+        }
+        for word in plain.split_whitespace() {
+            if word.starts_with("http://") || word.starts_with("https://") {
+                continue;
+            }
+            let cleaned = word.trim_matches(|ch: char| matches!(ch, '#' | '*' | '`' | '>' | '|' | '_' | '~'));
+            if cleaned.is_empty() || cleaned == "-" {
+                continue;
+            }
+            if !last_space {
+                out.push(' ');
+            }
+            out.push_str(cleaned);
+            last_space = false;
+            if out.chars().count() >= max_chars {
+                return out.chars().take(max_chars).collect();
+            }
+        }
+    }
+    out
+}
+
+/// Fetches compact plain-text body excerpts in parallel batches for instant local and Jev semantic filtering.
+#[tauri::command]
+async fn pull_excerpts(ids: Vec<String>) -> Result<String, String> {
+    if ids.is_empty() || ids.len() > MAX_EXCERPT_IDS || !ids.iter().all(|id| is_node_id(id)) {
+        return Err("invalid pull request ids".to_string());
+    }
+    let query = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { id body } } }";
+    let raw = graphql(query, serde_json::json!({ "ids": ids })).await?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let rows: Vec<serde_json::Value> = parsed["data"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| {
+            let id = node["id"].as_str()?;
+            let excerpt = extract_body_excerpt(node["body"].as_str().unwrap_or(""), BODY_EXCERPT_CHARS);
+            Some(serde_json::json!({ "id": id, "bodyExcerpt": excerpt }))
+        })
+        .collect();
+    Ok(serde_json::json!({ "data": rows }).to_string())
+}
+
 /// Fetches description, conversation and review threads in a single GraphQL round-trip when opening or prefetching a PR.
 #[tauri::command]
 async fn pull_details(repo: String, number: u64) -> Result<String, String> {
@@ -1512,7 +1628,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![queue, pull, pull_details, stack_neighbors, viewer, comment, message_devin, threads, dequeue, set_thread_resolved, reply_to_thread, merge_queue, merge_states, merge_status_poll, failing_checks, conversation, body, diff, approve, merge, close, open_in_browser, review_context, readiness_available, readiness, group_files])
+        .invoke_handler(tauri::generate_handler![queue, pull, pull_details, pull_excerpts, stack_neighbors, viewer, comment, message_devin, threads, dequeue, set_thread_resolved, reply_to_thread, merge_queue, merge_states, merge_status_poll, failing_checks, conversation, body, diff, approve, merge, close, open_in_browser, review_context, readiness_available, readiness, group_files])
         .run(tauri::generate_context!())
         .expect("error while running PR Review");
 }
@@ -1520,7 +1636,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_graphql_error, etag_store, extract_devin_org_id, fold_check_nodes, graphql_errors_only, parse_devin_credentials, parse_last_page, parse_required_check_rules, partition_for_hydration, summarize_checks, CachedPullDetail, DevinCredentials, GithubError, LatestCheck};
+    use super::{classify_graphql_error, etag_store, extract_body_excerpt, extract_devin_org_id, fold_check_nodes, graphql_errors_only, parse_devin_credentials, parse_last_page, parse_required_check_rules, partition_for_hydration, summarize_checks, CachedPullDetail, DevinCredentials, GithubError, LatestCheck};
 
     /// Talks to the real GitHub API with gh's token: `cargo test -- --ignored live_github --nocapture`.
     #[tokio::test]
@@ -1630,6 +1746,13 @@ mod tests {
         let mut etags = std::collections::HashMap::new();
         etag_store(&mut etags, "k1".to_string(), "\"e1\"".to_string(), "ok".to_string(), None);
         assert_eq!(etags.get("k1").map(|entry| entry.etag.as_str()), Some("\"e1\""));
+
+        let body = "<!-- hidden comment -->\n## Summary\nAdds [Stripe backoff](https://stripe.com/docs) for 429s.\n![shot](https://img.example/a.png)\n```ts\nconst x = 1;\n```\nSee https://example.com/run for logs.";
+        let excerpt = extract_body_excerpt(body, 200);
+        assert!(excerpt.contains("Summary Adds Stripe backoff for 429s."));
+        assert!(!excerpt.contains("hidden comment"));
+        assert!(!excerpt.contains("const x = 1"));
+        assert!(!excerpt.contains("https://"));
     }
 
     #[test]

@@ -32,6 +32,8 @@ export interface PullRequest {
   /** Names of required checks that failed; undefined until merge states load. */
   failingRequired?: string[];
   failingOptional?: number;
+  /** Compact plain-text excerpt of the PR body for local and semantic `/filter`. */
+  bodyExcerpt?: string;
 }
 
 export interface MergeState {
@@ -155,6 +157,24 @@ export async function fetchMergeStates(pulls: readonly PullRequest[], onBatch: (
   ]);
   const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
   if (failure != null) throw failure.reason instanceof Error ? failure.reason : new Error(String(failure.reason));
+}
+
+const EXCERPT_BATCH = 40;
+
+interface ExcerptResponse {
+  data?: { id: string; bodyExcerpt: string }[];
+  errors?: { message: string }[];
+}
+
+export async function fetchBodyExcerpts(ids: readonly string[], onBatch: (excerpts: { id: string; bodyExcerpt: string }[]) => void): Promise<void> {
+  if (ids.length === 0) return;
+  const batches = Array.from({ length: Math.ceil(ids.length / EXCERPT_BATCH) }, (_, index) => ids.slice(index * EXCERPT_BATCH, (index + 1) * EXCERPT_BATCH));
+  await Promise.allSettled(
+    batches.map(async (batch) => {
+      const response: ExcerptResponse = JSON.parse(await invoke<string>('pull_excerpts', { ids: batch }));
+      if (response.data != null) onBatch(response.data);
+    }),
+  );
 }
 
 export async function pollMergeStatuses(ids: readonly string[], onBatch: (states: MergeStateUpdate[]) => void): Promise<void> {
