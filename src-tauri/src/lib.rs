@@ -27,6 +27,14 @@ const QUEUE_SEARCH_FIELDS: &str = r#"
   repository { nameWithOwner }
 }"#;
 
+/// Same cheap fields for `viewer.pullRequests` (which includes Enterprise `internal` repos that GitHub's `search` index omits).
+const QUEUE_VIEWER_FIELDS: &str = r#"
+  id number title url isDraft
+  createdAt updatedAt headRefName headRefOid baseRefName
+  author { login avatarUrl }
+  repository { nameWithOwner isArchived }
+"#;
+
 const QUEUE_DETAIL_FIELDS: &str = r#"
 ... on PullRequest {
   id additions deletions changedFiles reviewDecision
@@ -454,6 +462,16 @@ fn extract_search_nodes(page: &serde_json::Value) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn extract_viewer_pull_nodes(page: &serde_json::Value) -> Vec<serde_json::Value> {
+    page["data"]["viewer"]["pullRequests"]["nodes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|node| node["id"].is_string() && node["repository"]["isArchived"].as_bool() != Some(true))
+        .collect()
+}
+
 #[derive(Clone)]
 struct CachedPullDetail {
     updated_at: String,
@@ -518,6 +536,98 @@ async fn spawn_detail_batches(
     }
 }
 
+/// Fetches all non-archived open PRs authored by the viewer via `viewer.pullRequests` (parallel DESC + ASC page 1).
+/// Unlike `search(author:@me)`, this includes Enterprise `internal` repos in sibling orgs (e.g. `OpenRouterIncubator/ori`).
+async fn fetch_viewer_open_pulls(
+    details: &mut tokio::task::JoinSet<(bool, Result<String, String>)>,
+    detail_query: &str,
+    live_query: &str,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let query = format!(
+        "query($cursor: String, $dir: OrderDirection!) {{ viewer {{ pullRequests(states: OPEN, first: {QUEUE_PAGE_SIZE}, after: $cursor, orderBy: {{ field: UPDATED_AT, direction: $dir }}) {{ totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ {QUEUE_VIEWER_FIELDS} }} }} }} }}"
+    );
+    let asc_task = {
+        let q = query.clone();
+        tokio::spawn(async move { graphql(&q, serde_json::json!({ "cursor": serde_json::Value::Null, "dir": "ASC" })).await })
+    };
+    let desc_raw = graphql(&query, serde_json::json!({ "cursor": serde_json::Value::Null, "dir": "DESC" })).await?;
+    let first_page: serde_json::Value = serde_json::from_str(&desc_raw).map_err(|error| format!("invalid viewer pulls response: {error}"))?;
+    let first_conn = &first_page["data"]["viewer"]["pullRequests"];
+    let total_count = first_conn["totalCount"].as_u64().unwrap_or(0) as usize;
+    let mut cursor = first_conn["pageInfo"]["endCursor"].as_str().map(str::to_string);
+    let mut has_next = first_conn["pageInfo"]["hasNextPage"].as_bool() == Some(true);
+
+    let mut fetched_total = first_conn["nodes"].as_array().map_or(0, Vec::len);
+    let mut desc_nodes: Vec<serde_json::Value> = extract_viewer_pull_nodes(&first_page)
+        .into_iter()
+        .filter(|node| node["id"].as_str().is_some_and(|id| seen.insert(id.to_string())))
+        .collect();
+    spawn_detail_batches(details, detail_query, live_query, &desc_nodes).await;
+
+    let mut asc_tail: Vec<serde_json::Value> = Vec::new();
+    let mut page_seen: std::collections::HashSet<String> = desc_nodes
+        .iter()
+        .filter_map(|node| node["id"].as_str().map(str::to_string))
+        .collect();
+
+    if has_next {
+        if let Some(text) = asc_task.await.ok().and_then(Result::ok) {
+            if let Ok(asc_page) = serde_json::from_str::<serde_json::Value>(&text) {
+                let raw_asc = asc_page["data"]["viewer"]["pullRequests"]["nodes"].as_array().cloned().unwrap_or_default();
+                let mut added_unique = 0usize;
+                for node in &raw_asc {
+                    if let Some(id) = node["id"].as_str() {
+                        if page_seen.insert(id.to_string()) {
+                            added_unique += 1;
+                        }
+                    }
+                }
+                fetched_total += added_unique;
+                let extra: Vec<serde_json::Value> = extract_viewer_pull_nodes(&asc_page)
+                    .into_iter()
+                    .rev()
+                    .filter(|node| node["id"].as_str().is_some_and(|id| seen.insert(id.to_string())))
+                    .collect();
+                spawn_detail_batches(details, detail_query, live_query, &extra).await;
+                asc_tail = extra;
+            }
+        }
+    } else {
+        asc_task.abort();
+    }
+
+    while has_next && cursor.is_some() && (total_count == 0 || fetched_total < total_count) {
+        let page: serde_json::Value = serde_json::from_str(&graphql(&query, serde_json::json!({ "cursor": cursor, "dir": "DESC" })).await?)
+            .map_err(|error| format!("invalid viewer pulls response: {error}"))?;
+        let conn = &page["data"]["viewer"]["pullRequests"];
+        let raw_nodes = conn["nodes"].as_array().cloned().unwrap_or_default();
+        let mut added_unique = 0usize;
+        for node in &raw_nodes {
+            if let Some(id) = node["id"].as_str() {
+                if page_seen.insert(id.to_string()) {
+                    added_unique += 1;
+                }
+            }
+        }
+        if added_unique == 0 {
+            break;
+        }
+        fetched_total += added_unique;
+        let fresh: Vec<serde_json::Value> = extract_viewer_pull_nodes(&page)
+            .into_iter()
+            .filter(|node| node["id"].as_str().is_some_and(|id| seen.insert(id.to_string())))
+            .collect();
+        spawn_detail_batches(details, detail_query, live_query, &fresh).await;
+        desc_nodes.extend(fresh);
+        cursor = conn["pageInfo"]["endCursor"].as_str().map(str::to_string);
+        has_next = conn["pageInfo"]["hasNextPage"].as_bool() == Some(true);
+    }
+
+    desc_nodes.extend(asc_tail);
+    Ok(desc_nodes)
+}
+
 #[tauri::command]
 async fn queue(kind: QueueKind) -> Result<String, String> {
     let search = format!(
@@ -530,62 +640,107 @@ async fn queue(kind: QueueKind) -> Result<String, String> {
     let mut asc_tail: Vec<serde_json::Value> = Vec::new();
     let mut details: tokio::task::JoinSet<(bool, Result<String, String>)> = tokio::task::JoinSet::new();
 
-    // Fire newest-first and oldest-first page 1 in parallel: covers <=200 PRs in 1 search round-trip.
-    let asc_task = {
-        let query = search.clone();
-        let q = search_query_asc(kind);
-        tokio::spawn(async move { graphql(&query, serde_json::json!({ "q": q, "cursor": serde_json::Value::Null })).await })
-    };
-    let desc_raw = graphql(&search, serde_json::json!({ "q": search_query(kind), "cursor": serde_json::Value::Null })).await?;
-    let first_page: serde_json::Value = serde_json::from_str(&desc_raw).map_err(|error| format!("invalid search response: {error}"))?;
-    let first_search = &first_page["data"]["search"];
-    let issue_count = first_search["issueCount"].as_u64().unwrap_or(0) as usize;
-    let mut cursor = first_search["pageInfo"]["endCursor"].as_str().map(str::to_string);
-    let mut has_next = first_search["pageInfo"]["hasNextPage"].as_bool() == Some(true);
-
-    let first_nodes: Vec<serde_json::Value> = extract_search_nodes(&first_page)
-        .into_iter()
-        .filter(|node| node["id"].as_str().is_some_and(|id| seen.insert(id.to_string())))
-        .collect();
-    spawn_detail_batches(&mut details, &detail, &live, &first_nodes).await;
-    desc_nodes.extend(first_nodes);
-
-    if has_next {
-        if let Some(text) = asc_task.await.ok().and_then(Result::ok) {
-            if let Ok(asc_page) = serde_json::from_str::<serde_json::Value>(&text) {
-                // Reverse asc-only nodes so the merged list stays ordered updated-desc.
-                let extra: Vec<serde_json::Value> = extract_search_nodes(&asc_page)
-                    .into_iter()
-                    .rev()
-                    .filter(|node| node["id"].as_str().is_some_and(|id| seen.insert(id.to_string())))
-                    .collect();
-                spawn_detail_batches(&mut details, &detail, &live, &extra).await;
-                asc_tail = extra;
-            }
-        }
+    if matches!(kind, QueueKind::Mine) {
+        desc_nodes = fetch_viewer_open_pulls(&mut details, &detail, &live, &mut seen).await?;
     } else {
-        asc_task.abort();
-    }
+        // For Involved, also collect `viewer.pullRequests` in parallel so Enterprise `internal` repos omitted by `search` still appear.
+        let viewer_task = matches!(kind, QueueKind::Involved).then(|| {
+            let query = format!(
+                "query($cursor: String) {{ viewer {{ pullRequests(states: OPEN, first: {QUEUE_PAGE_SIZE}, after: $cursor, orderBy: {{ field: UPDATED_AT, direction: DESC }}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {QUEUE_VIEWER_FIELDS} }} }} }} }}"
+            );
+            tokio::spawn(async move {
+                let mut all: Vec<serde_json::Value> = Vec::new();
+                let mut cursor: Option<String> = None;
+                loop {
+                    let raw = graphql(&query, serde_json::json!({ "cursor": cursor })).await?;
+                    let page: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+                    let conn = &page["data"]["viewer"]["pullRequests"];
+                    all.extend(extract_viewer_pull_nodes(&page));
+                    cursor = conn["pageInfo"]["endCursor"].as_str().map(str::to_string);
+                    if conn["pageInfo"]["hasNextPage"].as_bool() != Some(true) || cursor.is_none() {
+                        break;
+                    }
+                }
+                Ok::<Vec<serde_json::Value>, String>(all)
+            })
+        });
 
-    // Only paginate the middle gap when more than 200 PRs exist (or if the asc fetch failed).
-    while has_next && cursor.is_some() && (issue_count == 0 || seen.len() < issue_count) {
-        let page: serde_json::Value = serde_json::from_str(&graphql(&search, serde_json::json!({ "q": search_query(kind), "cursor": cursor })).await?)
-            .map_err(|error| format!("invalid search response: {error}"))?;
-        let result = &page["data"]["search"];
-        let fresh: Vec<serde_json::Value> = extract_search_nodes(&page)
+        // Fire newest-first and oldest-first page 1 in parallel: covers <=200 PRs in 1 search round-trip.
+        let asc_task = {
+            let query = search.clone();
+            let q = search_query_asc(kind);
+            tokio::spawn(async move { graphql(&query, serde_json::json!({ "q": q, "cursor": serde_json::Value::Null })).await })
+        };
+        let desc_raw = graphql(&search, serde_json::json!({ "q": search_query(kind), "cursor": serde_json::Value::Null })).await?;
+        let first_page: serde_json::Value = serde_json::from_str(&desc_raw).map_err(|error| format!("invalid search response: {error}"))?;
+        let first_search = &first_page["data"]["search"];
+        let issue_count = first_search["issueCount"].as_u64().unwrap_or(0) as usize;
+        let mut cursor = first_search["pageInfo"]["endCursor"].as_str().map(str::to_string);
+        let mut has_next = first_search["pageInfo"]["hasNextPage"].as_bool() == Some(true);
+
+        let first_nodes: Vec<serde_json::Value> = extract_search_nodes(&first_page)
             .into_iter()
             .filter(|node| node["id"].as_str().is_some_and(|id| seen.insert(id.to_string())))
             .collect();
-        if fresh.is_empty() {
-            break;
-        }
-        spawn_detail_batches(&mut details, &detail, &live, &fresh).await;
-        desc_nodes.extend(fresh);
-        cursor = result["pageInfo"]["endCursor"].as_str().map(str::to_string);
-        has_next = result["pageInfo"]["hasNextPage"].as_bool() == Some(true);
-    }
+        spawn_detail_batches(&mut details, &detail, &live, &first_nodes).await;
+        desc_nodes.extend(first_nodes);
 
-    desc_nodes.extend(asc_tail);
+        if has_next {
+            if let Some(text) = asc_task.await.ok().and_then(Result::ok) {
+                if let Ok(asc_page) = serde_json::from_str::<serde_json::Value>(&text) {
+                    // Reverse asc-only nodes so the merged list stays ordered updated-desc.
+                    let extra: Vec<serde_json::Value> = extract_search_nodes(&asc_page)
+                        .into_iter()
+                        .rev()
+                        .filter(|node| node["id"].as_str().is_some_and(|id| seen.insert(id.to_string())))
+                        .collect();
+                    spawn_detail_batches(&mut details, &detail, &live, &extra).await;
+                    asc_tail = extra;
+                }
+            }
+        } else {
+            asc_task.abort();
+        }
+
+        // Only paginate the middle gap when more than 200 PRs exist (or if the asc fetch failed).
+        while has_next && cursor.is_some() && (issue_count == 0 || seen.len() < issue_count) {
+            let page: serde_json::Value = serde_json::from_str(&graphql(&search, serde_json::json!({ "q": search_query(kind), "cursor": cursor })).await?)
+                .map_err(|error| format!("invalid search response: {error}"))?;
+            let result = &page["data"]["search"];
+            let fresh: Vec<serde_json::Value> = extract_search_nodes(&page)
+                .into_iter()
+                .filter(|node| node["id"].as_str().is_some_and(|id| seen.insert(id.to_string())))
+                .collect();
+            if fresh.is_empty() {
+                break;
+            }
+            spawn_detail_batches(&mut details, &detail, &live, &fresh).await;
+            desc_nodes.extend(fresh);
+            cursor = result["pageInfo"]["endCursor"].as_str().map(str::to_string);
+            has_next = result["pageInfo"]["hasNextPage"].as_bool() == Some(true);
+        }
+
+        desc_nodes.extend(asc_tail);
+
+        if let Some(task) = viewer_task {
+            if let Ok(Ok(viewer_nodes)) = task.await {
+                let extra: Vec<serde_json::Value> = viewer_nodes
+                    .into_iter()
+                    .filter(|node| node["id"].as_str().is_some_and(|id| seen.insert(id.to_string())))
+                    .collect();
+                if !extra.is_empty() {
+                    spawn_detail_batches(&mut details, &detail, &live, &extra).await;
+                    desc_nodes.extend(extra);
+                    desc_nodes.sort_by(|left, right| {
+                        right["updatedAt"]
+                            .as_str()
+                            .unwrap_or("")
+                            .cmp(left["updatedAt"].as_str().unwrap_or(""))
+                    });
+                }
+            }
+        }
+    }
 
     let search_meta: std::collections::HashMap<String, (String, String, String)> = desc_nodes
         .iter()

@@ -176,7 +176,37 @@ function startMockServer(): { url: string; stats: Map<string, StageServerStats>;
           const query = payload.query ?? '';
           const vars = payload.variables ?? {};
 
-          // 1a. Search query
+          // 1a. Viewer pullRequests query (used for Mine + merged into Involved)
+          if (query.includes('viewer { pullRequests(')) {
+            const authored = prs.filter((pr) => pr.author.login === 'sunwrobert');
+            const ordered = vars.dir === 'ASC' ? [...authored].reverse() : authored;
+            const offset = vars.cursor == null ? 0 : Number(vars.cursor);
+            const slice = ordered.slice(offset, offset + 100);
+            const nextOffset = offset + slice.length;
+            const hasNextPage = nextOffset < ordered.length;
+            await sleep(Math.round(SCALE * Math.max(250, 9 * slice.length)));
+            const nodes = slice.map((pr) => ({
+              id: pr.id,
+              number: pr.number,
+              title: pr.title,
+              url: pr.url,
+              isDraft: pr.isDraft,
+              createdAt: pr.createdAt,
+              updatedAt: pr.updatedAt,
+              headRefName: pr.headRefName,
+              headRefOid: pr.headRefOid,
+              baseRefName: pr.baseRefName,
+              author: pr.author,
+              repository: { ...pr.repository, isArchived: false },
+            }));
+            const { text, response } = jsonResp({
+              data: { viewer: { pullRequests: { totalCount: ordered.length, pageInfo: { hasNextPage, endCursor: hasNextPage ? String(nextOffset) : null }, nodes } } },
+            });
+            currentStage.bytesOut += text.length;
+            return response;
+          }
+
+          // 1b. Search query
           if (query.includes('search(')) {
             const q = String(vars.q ?? '');
             const list = q.includes('review-requested:@me') ? prs.slice(0, 20) : q.includes('author:@me') ? prs.slice(0, 150) : prs;
