@@ -1275,13 +1275,13 @@ fn extract_body_excerpt(body: &str, max_chars: usize) -> String {
     out
 }
 
-/// Fetches compact plain-text body excerpts in parallel batches for instant local and Jev semantic filtering.
+/// Fetches compact plain-text body excerpts and touched file paths in parallel batches for instant local and Jev filtering.
 #[tauri::command]
 async fn pull_excerpts(ids: Vec<String>) -> Result<String, String> {
     if ids.is_empty() || ids.len() > MAX_EXCERPT_IDS || !ids.iter().all(|id| is_node_id(id)) {
         return Err("invalid pull request ids".to_string());
     }
-    let query = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { id body } } }";
+    let query = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { id body files(first: 25) { nodes { path } } } } }";
     let raw = graphql(query, serde_json::json!({ "ids": ids })).await?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
     let rows: Vec<serde_json::Value> = parsed["data"]["nodes"]
@@ -1291,7 +1291,13 @@ async fn pull_excerpts(ids: Vec<String>) -> Result<String, String> {
         .filter_map(|node| {
             let id = node["id"].as_str()?;
             let excerpt = extract_body_excerpt(node["body"].as_str().unwrap_or(""), BODY_EXCERPT_CHARS);
-            Some(serde_json::json!({ "id": id, "bodyExcerpt": excerpt }))
+            let file_paths: Vec<&str> = node["files"]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|file| file["path"].as_str())
+                .collect();
+            Some(serde_json::json!({ "id": id, "bodyExcerpt": excerpt, "filePaths": file_paths }))
         })
         .collect();
     Ok(serde_json::json!({ "data": rows }).to_string())

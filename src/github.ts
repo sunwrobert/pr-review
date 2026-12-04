@@ -34,6 +34,8 @@ export interface PullRequest {
   failingOptional?: number;
   /** Compact plain-text excerpt of the PR body for local and semantic `/filter`. */
   bodyExcerpt?: string;
+  /** Up to 25 touched file paths, loaded lazily in the background for file-path and AI filtering. */
+  filePaths?: string[];
 }
 
 export interface MergeState {
@@ -161,12 +163,18 @@ export async function fetchMergeStates(pulls: readonly PullRequest[], onBatch: (
 
 const EXCERPT_BATCH = 40;
 
+export interface PullExcerptRow {
+  id: string;
+  bodyExcerpt: string;
+  filePaths?: string[];
+}
+
 interface ExcerptResponse {
-  data?: { id: string; bodyExcerpt: string }[];
+  data?: PullExcerptRow[];
   errors?: { message: string }[];
 }
 
-export async function fetchBodyExcerpts(ids: readonly string[], onBatch: (excerpts: { id: string; bodyExcerpt: string }[]) => void): Promise<void> {
+export async function fetchBodyExcerpts(ids: readonly string[], onBatch: (excerpts: PullExcerptRow[]) => void): Promise<void> {
   if (ids.length === 0) return;
   const batches = Array.from({ length: Math.ceil(ids.length / EXCERPT_BATCH) }, (_, index) => ids.slice(index * EXCERPT_BATCH, (index + 1) * EXCERPT_BATCH));
   await Promise.allSettled(

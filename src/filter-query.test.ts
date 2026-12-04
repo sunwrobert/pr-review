@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import type { PullRequest } from './github';
-import { highlightTitleHtml, localMatchStrength, parseFilterQuery, passesHardConstraints } from './filter-query';
+import { evaluateLocalMatch, evaluateMatch, highlightTitleHtml, parseFilterQuery, passesHardConstraints } from './filter-query';
+
+const NOW = Date.parse('2026-11-20T12:00:00Z');
 
 function makePull(overrides: Partial<PullRequest> = {}): PullRequest {
   return {
@@ -10,7 +12,7 @@ function makePull(overrides: Partial<PullRequest> = {}): PullRequest {
     url: 'https://github.com/OpenRouterTeam/openrouter-web/pull/54231',
     isDraft: false,
     createdAt: '2026-11-20T10:00:00Z',
-    updatedAt: '2026-11-20T12:00:00Z',
+    updatedAt: '2026-11-20T11:00:00Z',
     additions: 80,
     deletions: 20,
     changedFiles: 4,
@@ -29,49 +31,76 @@ function makePull(overrides: Partial<PullRequest> = {}): PullRequest {
     failingRequired: [],
     failingOptional: 0,
     bodyExcerpt: 'Adds exponential backoff when Stripe returns 429 during checkout.',
+    filePaths: ['services/cfw-frontend-api/src/routes/stripe-webhook.ts', 'packages/billing/src/retry.ts'],
     ...overrides,
   };
 }
 
-describe('parseFilterQuery & localMatchStrength', () => {
-  test('matches multi-word queries in any order and normalizes punctuation', () => {
-    const pull = makePull();
-    expect(localMatchStrength(pull, parseFilterQuery('fix stripe'))).toBe(2);
-    expect(localMatchStrength(pull, parseFilterQuery('stripe fix'))).toBe(2);
-    expect(localMatchStrength(pull, parseFilterQuery('ratelimit'))).toBe(2);
-    expect(localMatchStrength(pull, parseFilterQuery('cfwfrontendapi'))).toBe(2);
-    expect(localMatchStrength(pull, parseFilterQuery('stripe nonexistent'))).toBe(0);
+describe('filter relevance ranking', () => {
+  test('ranks exact number > exact title phrase > title tokens > meta > file > body > fuzzy > AI', () => {
+    const q = parseFilterQuery('popover icon');
+    const exactPhrase = makePull({ id: 'a', title: 'Popover icon fix', bodyExcerpt: '', filePaths: [] });
+    const splitTitle = makePull({ id: 'b', title: 'fix: adjust icon alignment inside popover menu', bodyExcerpt: '', filePaths: [] });
+    const metaOnly = makePull({ id: 'c', title: 'fix: menu styling', headRefName: 'popover-icon-tweaks', bodyExcerpt: '', filePaths: [] });
+    const fileOnly = makePull({ id: 'd', title: 'fix: styling', headRefName: 'ui-tweak', filePaths: ['src/components/popover-icon.tsx'], bodyExcerpt: '' });
+    const bodyOnly = makePull({ id: 'e', title: 'fix: styling', headRefName: 'ui-tweak', filePaths: [], bodyExcerpt: 'Fixes the popover icon flicker on open.' });
+    const aiOnly = makePull({ id: 'f', title: 'fix: menu alignment', headRefName: 'ui-tweak', filePaths: [], bodyExcerpt: '' });
+
+    const sExact = evaluateMatch(exactPhrase, q, { now: NOW });
+    const sSplit = evaluateMatch(splitTitle, q, { now: NOW });
+    const sMeta = evaluateMatch(metaOnly, q, { now: NOW });
+    const sFile = evaluateMatch(fileOnly, q, { now: NOW });
+    const sBody = evaluateMatch(bodyOnly, q, { now: NOW });
+    const sAi = evaluateMatch(aiOnly, q, { now: NOW, semanticScore: 0.92 });
+
+    expect(sExact.kind).toBe('exact');
+    expect(sSplit.kind).toBe('title');
+    expect(sMeta.kind).toBe('meta');
+    expect(sFile.kind).toBe('file');
+    expect(sFile.matchedFile).toBe('src/components/popover-icon.tsx');
+    expect(sBody.kind).toBe('body');
+    expect(sAi.kind).toBe('ai');
+
+    expect(sExact.score).toBeGreaterThan(sSplit.score);
+    expect(sSplit.score).toBeGreaterThan(sMeta.score);
+    expect(sMeta.score).toBeGreaterThan(sFile.score);
+    expect(sFile.score).toBeGreaterThan(sBody.score);
+    expect(sBody.score).toBeGreaterThan(sAi.score);
   });
 
-  test('matches PR body excerpt as a secondary hit', () => {
-    const pull = makePull();
-    expect(localMatchStrength(pull, parseFilterQuery('exponential checkout'))).toBe(1);
-    expect(localMatchStrength(pull, parseFilterQuery('stripe 429'))).toBe(1);
+  test('exact PR number scores highest', () => {
+    const target = makePull({ number: 6315, title: 'unrelated' });
+    const mention = makePull({ number: 7000, title: 'follow-up to #6315' });
+    const q = parseFilterQuery('6315');
+    expect(evaluateLocalMatch(target, q, false, NOW).score).toBeGreaterThan(evaluateLocalMatch(mention, q, false, NOW).score);
   });
 
-  test('supports quoted exact phrases and negation', () => {
-    const pull = makePull();
-    expect(localMatchStrength(pull, parseFilterQuery('"stripe webhook"'))).toBe(2);
-    expect(localMatchStrength(pull, parseFilterQuery('"webhook stripe"'))).toBe(0);
-    expect(localMatchStrength(pull, parseFilterQuery('stripe -checkout'))).toBe(0);
-    expect(localMatchStrength(pull, parseFilterQuery('stripe -docs'))).toBe(2);
+  test('supports typo-tolerant 1-edit fuzzy fallback without outranking exact hits', () => {
+    const pull = makePull({ title: 'feat: conversation virtualization' });
+    const typo = evaluateLocalMatch(pull, parseFilterQuery('virtulization'), false, NOW);
+    const exact = evaluateLocalMatch(pull, parseFilterQuery('virtualization'), false, NOW);
+    expect(typo.kind).toBe('fuzzy');
+    expect(typo.score).toBeGreaterThan(0);
+    expect(exact.score).toBeGreaterThan(typo.score);
   });
 
-  test('supports GitHub-style qualifiers and keeps unknown prefixes as plain text', () => {
+  test('supports OR, file:, lines:, files:, age:, negation, and keeps conventional prefixes as text', () => {
     const pull = makePull();
-    expect(localMatchStrength(pull, parseFilterQuery('repo:openrouter-web author:sunw is:ready -is:draft'))).toBe(2);
-    expect(localMatchStrength(pull, parseFilterQuery('is:draft'))).toBe(0);
-    expect(localMatchStrength(pull, parseFilterQuery('has:threads'))).toBe(0);
-    expect(localMatchStrength(makePull({ openThreads: 2 }), parseFilterQuery('has:threads'))).toBe(2);
-    expect(localMatchStrength(pull, parseFilterQuery('fix(cfw-frontend-api):'))).toBe(2);
+    expect(evaluateLocalMatch(pull, parseFilterQuery('billing OR checkout'), false, NOW).score).toBeGreaterThan(0);
+    expect(evaluateLocalMatch(pull, parseFilterQuery('file:stripe-webhook.ts'), false, NOW).score).toBeGreaterThan(0);
+    expect(evaluateLocalMatch(pull, parseFilterQuery('lines:<150 files:<=5 age:<2h'), false, NOW).score).toBeGreaterThan(0);
+    expect(evaluateLocalMatch(pull, parseFilterQuery('lines:>500'), false, NOW).score).toBe(0);
+    expect(evaluateLocalMatch(pull, parseFilterQuery('age:>24h'), false, NOW).score).toBe(0);
+    expect(evaluateLocalMatch(pull, parseFilterQuery('stripe -checkout'), false, NOW).score).toBe(0);
+    expect(evaluateLocalMatch(pull, parseFilterQuery('fix(cfw-frontend-api):'), false, NOW).score).toBeGreaterThan(0);
   });
 
-  test('passesHardConstraints blocks negated/qualifier mismatches even for semantic hits', () => {
+  test('passesHardConstraints blocks negated/qualifier mismatches even for AI hits', () => {
     const draft = makePull({ isDraft: true });
     const q = parseFilterQuery('billing -is:draft');
     expect(q.semanticText).toBe('billing');
-    expect(passesHardConstraints(draft, q)).toBe(false);
-    expect(passesHardConstraints(makePull(), q)).toBe(true);
+    expect(passesHardConstraints(draft, q, false, NOW)).toBe(false);
+    expect(evaluateMatch(draft, q, { now: NOW, semanticScore: 0.99 }).score).toBe(0);
   });
 
   test('highlightTitleHtml marks matched tokens safely', () => {

@@ -81,7 +81,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   merge_states: (args) => JSON.stringify({ data: { nodes: (args.ids as string[]).map((id) => (byId.has(id) ? mergeStateOf(byId.get(id) as FixturePull) : null)) } }),
   merge_status_poll: (args) => JSON.stringify({ data: { nodes: (args.ids as string[]).map((id) => { const pull = byId.get(id); if (pull == null) return null; const state = mergeStateOf(pull); return { id: state.id, mergeable: state.mergeable, mergeStateStatus: state.mergeStateStatus }; }) } }),
   failing_checks: (args) => JSON.stringify({ data: (args.pulls as { id: string }[]).map(({ id }) => (byId.has(id) ? failingChecksOf(byId.get(id) as FixturePull) : { id, failingRequired: [], failingOptional: 0 })) }),
-  pull_excerpts: (args) => JSON.stringify({ data: (args.ids as string[]).map((id) => { const pull = byId.get(id); return { id, bodyExcerpt: pull == null ? '' : `Summary for PR #${pull.number}: ${pull.title}` }; }) }),
+  pull_excerpts: (args) => JSON.stringify({ data: (args.ids as string[]).map((id) => { const pull = byId.get(id); return { id, bodyExcerpt: pull == null ? '' : `Summary for PR #${pull.number}: ${pull.title}`, filePaths: pull == null ? [] : [`src/module-${pull.number % 5}/file-${pull.number}.ts`] }; }) }),
   pull_details: (args) => {
     const pull = byNumber.get(args.number as number) ?? pulls[0]!;
     const bodyHTML = IS_DEMO ? demoBody(pull) : generateBody(pull);

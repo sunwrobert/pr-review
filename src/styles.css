@@ -507,6 +507,7 @@ img { -webkit-user-drag: none; }
 .search kbd { order: 5; }
 #pr-list .filter-hit { background: color-mix(in srgb, var(--accent) 22%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
 .ai-match-pill { display: inline-block; margin-right: 5px; padding: 0 4px; border-radius: 4px; font-size: 10px; font-weight: 700; line-height: 15px; vertical-align: 1px; color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.match-pill { display: inline-block; margin-right: 5px; padding: 0 4px; border-radius: 4px; font-size: 10px; font-weight: 600; line-height: 15px; vertical-align: 1px; color: var(--text-3); background: var(--bg-hover); border: 1px solid var(--border); }
 .search.searching { border-color: var(--accent); }
 .search { overflow: hidden; }
 .search.searching::before { content: ''; position: absolute; left: 0; bottom: 0; height: 2px; width: 40%; background: var(--accent); border-radius: 2px; will-change: transform; animation: slide 1s cubic-bezier(.45, .05, .35, .95) infinite; }

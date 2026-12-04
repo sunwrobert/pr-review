@@ -12,8 +12,8 @@ import { buildAgentPrompt, isConflicted, isFailing, isTriageCandidate, needsAtte
 import { applyThemeColors, SYSTEM_THEME_ID, THEMES, themeById, type AppTheme } from './themes';
 import { ThemePicker } from './theme-picker';
 import './styles.css';
-import { approvePull, dequeuePull, closePull, commentOnPull, messageDevinSession, fetchViewerLogin, resetConnections, usesMergeQueue, fetchBodyExcerpts, fetchDiff, fetchMergeStates, fetchPull, fetchQueue, fetchStackNeighbors, pollMergeStatuses, type MergeState, type MergeStateUpdate, mergePull, openInBrowser, type MergeMethod, type PullRequest, type QueueKind } from './github';
-import { highlightTitleHtml, localMatchStrength, parseFilterQuery, passesHardConstraints, type FilterQuery } from './filter-query';
+import { approvePull, dequeuePull, closePull, commentOnPull, messageDevinSession, fetchViewerLogin, resetConnections, usesMergeQueue, fetchBodyExcerpts, fetchDiff, fetchMergeStates, fetchPull, fetchQueue, fetchStackNeighbors, pollMergeStatuses, type MergeState, type MergeStateUpdate, type PullExcerptRow, mergePull, openInBrowser, type MergeMethod, type PullRequest, type QueueKind } from './github';
+import { evaluateLocalMatch, evaluateMatch, highlightTitleHtml, parseFilterQuery, passesHardConstraints, type FilterQuery, type MatchEvaluation } from './filter-query';
 import { diffCacheKey, invalidatePullDetails, loadPullDetails } from './pull-details';
 import { GroupedReview } from './grouped-review';
 import { groupWithAi } from './file-grouping-ai';
@@ -30,7 +30,7 @@ import { enableTooltips } from './tooltip';
 import { groupPulls, type PullGroup } from './grouping';
 import { adoptImages, imageUrlsInHtml, preloadImages } from './image-cache';
 import { routeLinksToBrowser } from './external-links';
-import { isSemanticMatch, semanticMatches } from './semantic-search';
+import { SEMANTIC_MATCH_THRESHOLD, semanticMatches } from './semantic-search';
 import { VirtualList, type VirtualRow } from './virtual-list';
 import { invalidateConversation, loadConversation, type ConversationItem } from './conversation';
 import { isReady, isRecent, isSmall, matchesSmartFilter, sortPulls, type SmartFilter, type SortOrder } from './smart';
@@ -279,15 +279,11 @@ function currentFilterQuery(): FilterQuery {
   return parsedFilterCache;
 }
 
-function isSemanticHit(pull: PullRequest, query: FilterQuery): boolean {
-  if (query.semanticText === '' || semanticQuery !== query.semanticText) return false;
-  return passesHardConstraints(pull, query, stackSlots.has(pull.id)) && isSemanticMatch(semanticScores.get(pull.id));
-}
+let matchInfoById = new Map<string, MatchEvaluation>();
 
-function matchesQuery(pull: PullRequest, query: FilterQuery): boolean {
-  if (query.isEmpty) return true;
-  if (localMatchStrength(pull, query, stackSlots.has(pull.id)) > 0) return true;
-  return isSemanticHit(pull, query);
+function semanticScoreFor(pull: PullRequest, query: FilterQuery): number | undefined {
+  if (query.semanticText === '' || semanticQuery !== query.semanticText) return undefined;
+  return semanticScores.get(pull.id);
 }
 
 const FILTER_AI_ICON = icon('sparkles');
@@ -301,7 +297,7 @@ function renderFilterCount(pulls: readonly PullRequest[], query: FilterQuery): v
   if (!hasQuery) return;
   const count = pulls.length;
   const isSemanticDone = isAiEnabled && query.semanticText !== '' && semanticQuery === query.semanticText && !isSemanticLoading;
-  const aiAdded = isSemanticDone ? pulls.filter((pull) => localMatchStrength(pull, query, stackSlots.has(pull.id)) === 0).length : 0;
+  const aiAdded = isSemanticDone ? pulls.filter((pull) => matchInfoById.get(pull.id)?.kind === 'ai').length : 0;
   const showSparkle = isAiEnabled && (isSemanticLoading || isSemanticDone);
   const renderKey = `${count}:${showSparkle ? 1 : 0}`;
   if (dom.filterCount.dataset.key !== renderKey) {
@@ -317,12 +313,12 @@ function renderFilterCount(pulls: readonly PullRequest[], query: FilterQuery): v
     : semanticError != null && isAiEnabled
       ? `${count} local match${count === 1 ? '' : 'es'} · Jev AI failed: ${semanticError}`
       : aiAdded > 0
-        ? `${count} matching PR${count === 1 ? '' : 's'} (${count - aiAdded} local + ${aiAdded} AI)`
+        ? `${count} matching PR${count === 1 ? '' : 's'} (${count - aiAdded} local + ${aiAdded} AI · sorted by match strength)`
         : isSemanticDone
           ? count === 0
             ? 'No matching PRs (checked with Jev AI)'
-            : `${count} matching PR${count === 1 ? '' : 's'} (checked with Jev AI)`
-          : `${count === 0 ? 'No matching PRs' : `${count} matching PR${count === 1 ? '' : 's'}`}${isAiEnabled ? '' : ' · local filter (supports multi-word, -exclude, is:ready, is:draft, repo:, author:)'}`;
+            : `${count} matching PR${count === 1 ? '' : 's'} (checked with Jev AI · sorted by match strength)`
+          : `${count === 0 ? 'No matching PRs' : `${count} matching PR${count === 1 ? '' : 's'}`}${isAiEnabled ? '' : ' · local filter (OR, -exclude, file:, lines:<100, age:<2d, is:ready/draft/failing, repo:, author:)'}`;
   if (dom.filterCount.dataset.tip !== title) dom.filterCount.dataset.tip = title;
 }
 
@@ -361,8 +357,9 @@ function scheduleSemanticSearch(): void {
     const controller = new AbortController();
     semanticAbort = controller;
     // Only ask Jev about PRs that pass hard qualifiers/negations and haven't already matched locally.
+    const now = Date.now();
     const candidates = listedPulls().filter(
-      (pull) => passesHardConstraints(pull, query, stackSlots.has(pull.id)) && localMatchStrength(pull, query, stackSlots.has(pull.id)) === 0,
+      (pull) => passesHardConstraints(pull, query, stackSlots.has(pull.id), now) && evaluateLocalMatch(pull, query, stackSlots.has(pull.id), now).score === 0,
     );
     if (candidates.length === 0) {
       semanticQuery = semanticText;
@@ -456,19 +453,40 @@ function computeLists(): void {
   const needle = query.raw.toLowerCase();
   const now = Date.now();
   const pasted = new Set(pastedOrder?.numbers ?? []);
-  const matching = pulls.filter((pull) => (pasted.has(pull.number) || (state.smartFilter === 'attention' ? isMergeStateSettled(pull) && needsAttention(pull) : state.smartFilter === 'tested' ? isTested(pull) : matchesSmartFilter(pull, state.smartFilter, now))) && matchesQuery(pull, query));
+  const nextMatches = new Map<string, MatchEvaluation>();
+  const matching = pulls.filter((pull) => {
+    const passesSmart =
+      pasted.has(pull.number) ||
+      (state.smartFilter === 'attention'
+        ? isMergeStateSettled(pull) && needsAttention(pull)
+        : state.smartFilter === 'tested'
+          ? isTested(pull)
+          : matchesSmartFilter(pull, state.smartFilter, now));
+    if (!passesSmart) return false;
+    if (query.isEmpty) return true;
+    const evaluation = evaluateMatch(pull, query, {
+      isStacked: stackSlots.has(pull.id),
+      now,
+      semanticScore: semanticScoreFor(pull, query),
+      semanticThreshold: SEMANTIC_MATCH_THRESHOLD,
+    });
+    if (evaluation.score <= 0) return false;
+    nextMatches.set(pull.id, evaluation);
+    return true;
+  });
+  matchInfoById = nextMatches;
   const baseRanked = sortPulls(matching, state.sortOrder, now, aiScoreFor);
-  // When filtering by text, rank title/metadata matches ahead of body-excerpt matches ahead of AI-only semantic matches.
-  const ranked = query.positiveText.length === 0
+  // Exact and title matches always sort ahead of branch/file/body/fuzzy/AI matches; ties keep the chosen sort order.
+  const isRelevanceSorted = query.positiveText.length > 0;
+  const ranked = !isRelevanceSorted
     ? baseRanked
-    : [...baseRanked].sort((left, right) => {
-        const leftStrength = localMatchStrength(left, query, stackSlots.has(left.id));
-        const rightStrength = localMatchStrength(right, query, stackSlots.has(right.id));
-        if (leftStrength !== rightStrength) return rightStrength - leftStrength;
-        if (leftStrength === 0) return (semanticScores.get(right.id) ?? 0) - (semanticScores.get(left.id) ?? 0);
-        return 0;
-      });
-  filteredCache = pastedOrder != null ? withLeaving(applyPastedOrder(orderByStacks(ranked, stackSlots), pastedOrder)) : orderByStacks(stableOrder.apply(withLeaving(ranked), [state.kind, state.smartFilter, state.sortOrder, needle, isGrouped].join('|')), stackSlots);
+    : [...baseRanked].sort((left, right) => (nextMatches.get(right.id)?.score ?? 0) - (nextMatches.get(left.id)?.score ?? 0));
+  filteredCache =
+    pastedOrder != null
+      ? withLeaving(applyPastedOrder(orderByStacks(ranked, stackSlots), pastedOrder))
+      : isRelevanceSorted
+        ? withLeaving(ranked)
+        : orderByStacks(stableOrder.apply(withLeaving(ranked), [state.kind, state.smartFilter, state.sortOrder, needle, isGrouped].join('|')), stackSlots);
   visibleCache = !isGrouped || groups.length === 0 ? filteredCache : listSections(filteredCache).flatMap((section) => (section.group != null && collapsedGroups.has(section.group.id) ? [] : section.pulls));
 }
 
@@ -750,16 +768,40 @@ function stackPill(pull: PullRequest): string {
   return `<span class="stack-pill" title="Stacked PR ${slot.index + 1} of ${slot.size} (${escapeHtml(position)})">${icon('layers')}${slot.index + 1}/${slot.size}</span>`;
 }
 
+function matchBadge(pull: PullRequest, query: FilterQuery): string {
+  if (query.isEmpty || query.positiveText.length === 0) return '';
+  const match = matchInfoById.get(pull.id);
+  if (match == null) return '';
+  switch (match.kind) {
+    case 'file':
+      return `<span class="match-pill" title="Matched file: ${escapeHtml(match.matchedFile ?? '')}">file</span>`;
+    case 'body':
+      return '<span class="match-pill" title="Matched in PR description">body</span>';
+    case 'fuzzy':
+      return '<span class="match-pill" title="Fuzzy match">~</span>';
+    case 'ai': {
+      const pct = Math.round((semanticScoreFor(pull, query) ?? 0) * 100);
+      return `<span class="ai-match-pill" title="Matched semantically by Jev AI (${pct}%)">AI</span>`;
+    }
+    case 'exact':
+    case 'title':
+    case 'meta':
+    case 'none':
+      return '';
+    default:
+      return match.kind satisfies never;
+  }
+}
+
 function rowHtml(pull: PullRequest, primaryRepo: string | undefined, query: FilterQuery, stackClass = ''): string {
   const isChecked = state.checkedIds.has(pull.id);
   const exit = leaving.get(pull.id);
-  const isAiOnlyMatch = !query.isEmpty && query.positiveText.length > 0 && localMatchStrength(pull, query, stackSlots.has(pull.id)) === 0 && isSemanticHit(pull, query);
   const titleMarkup = query.positiveText.length > 0 ? highlightTitleHtml(pull.title, query, escapeHtml) : escapeHtml(pull.title);
   return `<li data-key="${pull.id}" data-id="${pull.id}" class="${pull.id === state.selectedId ? 'selected' : ''}${stackClass}${isChecked ? ' checked' : ''}${pull.queueEntry != null ? ' queued' : ''}${exit != null ? ' leaving' : ''}${exit?.isPending === true ? ' pending' : ''}${failedMerges.has(pull.id) ? ' merge-failed' : ''}"${exit != null ? ` data-leaving="${escapeHtml(exit.label)}"` : ''}>
         <span class="check-box" data-check="${pull.id}" role="checkbox" aria-checked="${isChecked}" title="Select  E / ⇧V"></span>
         ${statusIcon(pull)}
         <span class="id" title="${escapeHtml(pull.repository.nameWithOwner)}">${repoTag(pull, primaryRepo)}#${pull.number}</span>
-        <span class="t">${stackPill(pull)}${isAiOnlyMatch ? '<span class="ai-match-pill" title="Matched semantically by Jev AI">AI</span>' : ''}${titleMarkup}</span>
+        <span class="t">${stackPill(pull)}${matchBadge(pull, query)}${titleMarkup}</span>
         <span class="right">${(pull.openThreads ?? 0) > 0 ? `<span class="thread-pill" title="${pull.openThreads} unresolved thread${pull.openThreads === 1 ? '' : 's'}  ⇧C">${icon('comment')}${pull.openThreads}</span>` : ''}${pull.queueEntry != null ? `<span class="queue-pill" title="${escapeHtml(queueLabel(pull))}">Queued</span>` : ''}${readinessDot(pull)}${checksIcon(pull)}<span class="delta"><i class="add">+${pull.additions}</i> <i class="del">−${pull.deletions}</i></span><span class="age">${relativeTime(pull.updatedAt)}</span>${avatar(pull)}</span>
       </li>`;
 }
@@ -1898,7 +1940,7 @@ function restoreSavedQueues(): void {
       savedQueueAt.set(kind, saved.at);
       for (const pull of restored) {
         if (pull.bodyExcerpt != null && !bodyExcerptCache.has(pull.id)) {
-          bodyExcerptCache.set(pull.id, { updatedAt: pull.updatedAt, excerpt: pull.bodyExcerpt });
+          bodyExcerptCache.set(pull.id, { updatedAt: pull.updatedAt, excerpt: pull.bodyExcerpt, filePaths: pull.filePaths });
         }
         if (pull.mergeStateStatus !== 'UNKNOWN' && pull.failingRequired != null && !mergeStateCache.has(pull.id)) {
           mergeStateCache.set(pull.id, {
@@ -2058,21 +2100,24 @@ function manualRefresh(): void {
   });
 }
 
-const bodyExcerptCache = new Map<string, { updatedAt: string; excerpt: string }>();
+const bodyExcerptCache = new Map<string, { updatedAt: string; excerpt: string; filePaths?: string[] }>();
 const bodyExcerptInFlight = new Set<string>();
 
-function applyBodyExcerpts(excerpts: readonly { id: string; bodyExcerpt: string }[]): void {
+function applyBodyExcerpts(excerpts: readonly PullExcerptRow[]): void {
   if (excerpts.length === 0) return;
-  const byId = new Map(excerpts.map((item) => [item.id, item.bodyExcerpt]));
+  const byId = new Map(excerpts.map((item) => [item.id, item]));
   let activeChanged = false;
   queueCache.forEach((pulls, kind) => {
     let changed = false;
     const updated = pulls.map((pull) => {
-      const excerpt = byId.get(pull.id);
-      if (excerpt == null || pull.bodyExcerpt === excerpt) return pull;
-      bodyExcerptCache.set(pull.id, { updatedAt: pull.updatedAt, excerpt });
+      const row = byId.get(pull.id);
+      if (row == null) return pull;
+      const sameExcerpt = pull.bodyExcerpt === row.bodyExcerpt;
+      const sameFiles = row.filePaths == null || (pull.filePaths?.length === row.filePaths.length && pull.filePaths.every((p, idx) => p === row.filePaths?.[idx]));
+      if (sameExcerpt && sameFiles) return pull;
+      bodyExcerptCache.set(pull.id, { updatedAt: pull.updatedAt, excerpt: row.bodyExcerpt, filePaths: row.filePaths });
       changed = true;
-      return { ...pull, bodyExcerpt: excerpt };
+      return { ...pull, bodyExcerpt: row.bodyExcerpt, ...(row.filePaths != null ? { filePaths: row.filePaths } : {}) };
     });
     if (!changed) return;
     queueCache.set(kind, updated);
@@ -2093,7 +2138,7 @@ function loadBodyExcerpts(pulls: readonly PullRequest[]): void {
     .filter((pull) => {
       if (bodyExcerptInFlight.has(pull.id)) return false;
       const cached = bodyExcerptCache.get(pull.id);
-      return cached == null || cached.updatedAt !== pull.updatedAt;
+      return cached == null || cached.updatedAt !== pull.updatedAt || cached.filePaths == null;
     })
     .map((pull) => pull.id);
   if (missing.length === 0) return;
@@ -2124,7 +2169,10 @@ function refresh(kind: QueueKind, isForced = false): Promise<void> {
       const merged = pulls.map((pull) => {
         const withState = mergeStateCache.has(pull.id) && mergeStateCache.get(pull.id)?.updatedAt === pull.updatedAt ? { ...pull, ...mergeStateCache.get(pull.id)?.state } : pull;
         const cachedExcerpt = bodyExcerptCache.get(pull.id);
-        const withExcerpt = cachedExcerpt != null && cachedExcerpt.updatedAt === pull.updatedAt ? { ...withState, bodyExcerpt: cachedExcerpt.excerpt } : withState;
+        const withExcerpt =
+          cachedExcerpt != null && cachedExcerpt.updatedAt === pull.updatedAt
+            ? { ...withState, bodyExcerpt: cachedExcerpt.excerpt, ...(cachedExcerpt.filePaths != null ? { filePaths: cachedExcerpt.filePaths } : {}) }
+            : withState;
         return withOptimisticQueue(withExcerpt);
       });
       queueCache.set(kind, merged);
