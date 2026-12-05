@@ -37,7 +37,55 @@ function makePull(overrides: Partial<PullRequest> = {}): PullRequest {
 }
 
 describe('filter relevance ranking', () => {
-  test('ranks exact number > exact title phrase > title tokens > meta > file > body > fuzzy > AI', () => {
+  test('searching "Ori" prioritizes ori repo + Ori PRs and excludes historical/priority/stories false positives', () => {
+    const q = parseFilterQuery('Ori');
+    const oriRepoPr = makePull({
+      id: 'ori-repo',
+      number: 6315,
+      repository: { nameWithOwner: 'OpenRouterIncubator/ori' },
+      title: 'fix(desktop): keep menu icons steady on open',
+      headRefName: 'devin/menu-icons',
+      bodyExcerpt: '',
+      filePaths: [],
+    });
+    const oriScopePr = makePull({
+      id: 'ori-scope',
+      number: 71723,
+      title: 'fix(ori): retain unapplied MCP access edits',
+      headRefName: 'devin/mcp-edits',
+      bodyExcerpt: '',
+      filePaths: [],
+    });
+    const oriTitlePr = makePull({
+      id: 'ori-title',
+      number: 72525,
+      title: 'fix(web): retry Ori setup permission reads',
+      headRefName: 'devin/setup-perms',
+      bodyExcerpt: '',
+      filePaths: [],
+    });
+    const historicalFalse = makePull({
+      id: 'false-historical',
+      number: 886,
+      repository: { nameWithOwner: 'OpenRouterTeam/agent-plugins' },
+      title: 'fix(bean): recognize historical kickoff punctuation',
+      headRefName: 'devin/historical-kickoff',
+      bodyExcerpt: 'Preserves original authorization priority in stories.',
+      filePaths: ['components/Button.stories.tsx'],
+    });
+
+    const sRepo = evaluateLocalMatch(oriRepoPr, q, false, NOW);
+    const sScope = evaluateLocalMatch(oriScopePr, q, false, NOW);
+    const sTitle = evaluateLocalMatch(oriTitlePr, q, false, NOW);
+    const sFalse = evaluateLocalMatch(historicalFalse, q, false, NOW);
+
+    expect(sRepo.score).toBeGreaterThan(sScope.score);
+    expect(sScope.score).toBeGreaterThan(sTitle.score);
+    expect(sTitle.score).toBeGreaterThan(0);
+    expect(sFalse.score).toBe(0);
+  });
+
+  test('ranks exact repo/phrase > title tokens > meta > file > body > fuzzy > AI', () => {
     const q = parseFilterQuery('popover icon');
     const exactPhrase = makePull({ id: 'a', title: 'Popover icon fix', bodyExcerpt: '', filePaths: [] });
     const splitTitle = makePull({ id: 'b', title: 'fix: adjust icon alignment inside popover menu', bodyExcerpt: '', filePaths: [] });
@@ -75,13 +123,15 @@ describe('filter relevance ranking', () => {
     expect(evaluateLocalMatch(target, q, false, NOW).score).toBeGreaterThan(evaluateLocalMatch(mention, q, false, NOW).score);
   });
 
-  test('supports typo-tolerant 1-edit fuzzy fallback without outranking exact hits', () => {
+  test('supports typo-tolerant 1-edit fuzzy fallback without false-matching short words', () => {
     const pull = makePull({ title: 'feat: conversation virtualization' });
     const typo = evaluateLocalMatch(pull, parseFilterQuery('virtulization'), false, NOW);
     const exact = evaluateLocalMatch(pull, parseFilterQuery('virtualization'), false, NOW);
     expect(typo.kind).toBe('fuzzy');
     expect(typo.score).toBeGreaterThan(0);
     expect(exact.score).toBeGreaterThan(typo.score);
+    // Short words should not fuzzy-match unrelated words
+    expect(evaluateLocalMatch(makePull({ title: 'fix: org settings' }), parseFilterQuery('ori'), false, NOW).score).toBe(0);
   });
 
   test('supports OR, file:, lines:, files:, age:, negation, and keeps conventional prefixes as text', () => {
@@ -103,9 +153,13 @@ describe('filter relevance ranking', () => {
     expect(evaluateMatch(draft, q, { now: NOW, semanticScore: 0.99 }).score).toBe(0);
   });
 
-  test('highlightTitleHtml marks matched tokens safely', () => {
+  test('highlightTitleHtml marks matched tokens safely without highlighting mid-word short tokens', () => {
     const escape = (s: string) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const html = highlightTitleHtml('fix: handle <Stripe> webhook', parseFilterQuery('stripe webhook'), escape);
-    expect(html).toBe('fix: handle &lt;<mark class="filter-hit">Stripe</mark>&gt; <mark class="filter-hit">webhook</mark>');
+    expect(highlightTitleHtml('fix: handle <Stripe> webhook', parseFilterQuery('stripe webhook'), escape)).toBe(
+      'fix: handle &lt;<mark class="filter-hit">Stripe</mark>&gt; <mark class="filter-hit">webhook</mark>',
+    );
+    expect(highlightTitleHtml('fix(ori): historical priority', parseFilterQuery('ori'), escape)).toBe(
+      'fix(<mark class="filter-hit">ori</mark>): historical priority',
+    );
   });
 });

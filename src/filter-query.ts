@@ -37,7 +37,7 @@ export interface FilterQuery {
 export type MatchKind = 'none' | 'exact' | 'title' | 'meta' | 'file' | 'body' | 'fuzzy' | 'ai';
 
 export interface MatchEvaluation {
-  /** Relevance score: higher sorts first (exact 1000 > title 550-900 > meta 400+ > file 300+ > body 200+ > fuzzy 120+ > ai 50-99). */
+  /** Relevance score: higher sorts first (exact # / repo / scope > title word-boundary > meta word-start > file > body > fuzzy > ai). */
   score: number;
   kind: MatchKind;
   /** First matching touched file path when `kind === 'file'`. */
@@ -62,12 +62,30 @@ const QUALIFIER_ALIASES: Record<string, QualifierKey> = {
   updated: 'age',
 };
 
+/** Short unquoted tokens (<= 4 chars, e.g. `ori`, `mcp`, `api`, `ui`, `db`) only match at word starts, never mid-word (`historical`, `priority`, `stories`). */
+const SHORT_WORD_START_LIMIT = 4;
+
 function compactText(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Splits text on camelCase boundaries and punctuation/whitespace into lowercase words. */
+export function extractWords(text: string): string[] {
+  const spaced = text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+  return spaced
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word.length > 0);
+}
+
+/** Extracts the conventional commit scope from a PR title, e.g. `fix(ori): ...` -> `ori`. */
+export function conventionalScope(title: string): string | null {
+  const match = /^\w+\(([^)]+)\):/.exec(title.trim());
+  return match?.[1]?.trim().toLowerCase() ?? null;
 }
 
 function parseClause(segment: string): FilterClause {
@@ -124,7 +142,7 @@ function parseClause(segment: string): FilterClause {
   return { positiveText, negativeText, qualifiers };
 }
 
-/** Splits on unquoted `OR` (case-sensitive uppercase `OR`, like GitHub search, so lowercase "or" stays a normal word). */
+/** Splits on unquoted uppercase `OR`, keeping lowercase "or" as a normal word. */
 function splitOrClauses(input: string): string[] {
   const parts: string[] = [];
   let current = '';
@@ -310,29 +328,38 @@ function matchesQualifier(pull: PullRequest, qualifier: Qualifier, isStacked: bo
   return qualifier.negated ? !matched : matched;
 }
 
-function termInText(term: TextTerm, text: string, compact: string): boolean {
-  if (text.includes(term.raw)) return true;
-  if (!term.quoted && term.compact.length >= 3 && compact.includes(term.compact)) return true;
-  return false;
-}
-
 function isWordBoundaryMatch(text: string, needle: string): boolean {
   return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(needle)}(?:$|[^a-z0-9])`, 'i').test(text);
 }
 
-/** True when `needle` (length >= 4) is within Damerau-Levenshtein edit distance 1 of `word` (catches 1-char typos/transpositions). */
+/** Word-start match: avoids matching short words (`ori`, `api`, `ui`) inside unrelated words (`historical`, `priority`, `stories`, `build`). */
+function termStartsWord(term: TextTerm, words: readonly string[], rawText: string, exactOnlyShort = false): boolean {
+  if (term.quoted) return rawText.includes(term.raw);
+  // Tokens with punctuation (e.g. `fix(web):`, `file-40015.ts`, `#6315`) match directly verbatim.
+  if (/[^a-z0-9]/.test(term.raw)) return rawText.includes(term.raw);
+  if (exactOnlyShort && term.raw.length <= 3) return words.includes(term.raw);
+  return words.some((word) => word.startsWith(term.raw));
+}
+
+/** Substring / punctuation-normalized match — disabled for short tokens (<= 4 chars) so `ori` never hits `priority` or `stories`. */
+function termMatchesText(term: TextTerm, words: readonly string[], rawText: string, compact: string, allowMidWord = true, exactOnlyShort = false): boolean {
+  if (termStartsWord(term, words, rawText, exactOnlyShort)) return true;
+  if (!allowMidWord || term.quoted) return false;
+  if (term.raw.length <= SHORT_WORD_START_LIMIT) return false;
+  if (rawText.includes(term.raw)) return true;
+  return term.compact.length >= 5 && compact.includes(term.compact);
+}
+
+/** True when `needle` (length >= 5) is within Damerau-Levenshtein edit distance 1 of `word` (catches 1-char typos/transpositions). */
 function withinOneEdit(needle: string, word: string): boolean {
-  const a = needle;
-  const b = word;
-  const diff = Math.abs(a.length - b.length);
-  if (diff > 1 || a.length < 4 || b.length < 4) return false;
-  if (a === b) return true;
-  if (a.length === b.length) {
+  const diff = Math.abs(needle.length - word.length);
+  if (diff > 1 || needle.length < 5 || word.length < 5) return false;
+  if (needle === word) return true;
+  if (needle.length === word.length) {
     let mismatches = 0;
-    for (let i = 0; i < a.length; i += 1) {
-      if (a[i] === b[i]) continue;
-      // Adjacent transposition (e.g. "virtulization" / "notificaiton") counts as 1 edit.
-      if (mismatches === 0 && i + 1 < a.length && a[i] === b[i + 1] && a[i + 1] === b[i]) {
+    for (let i = 0; i < needle.length; i += 1) {
+      if (needle[i] === word[i]) continue;
+      if (mismatches === 0 && i + 1 < needle.length && needle[i] === word[i + 1] && needle[i + 1] === word[i]) {
         mismatches += 1;
         i += 1;
         continue;
@@ -342,7 +369,7 @@ function withinOneEdit(needle: string, word: string): boolean {
     }
     return mismatches === 1;
   }
-  const [shorter, longer] = a.length < b.length ? [a, b] : [b, a];
+  const [shorter, longer] = needle.length < word.length ? [needle, word] : [word, needle];
   let si = 0;
   let li = 0;
   let skipped = false;
@@ -361,50 +388,77 @@ function withinOneEdit(needle: string, word: string): boolean {
 }
 
 function fuzzyMatchesWords(term: TextTerm, words: readonly string[]): boolean {
-  if (term.quoted || term.raw.length < 4 || /^#?\d+$/.test(term.raw)) return false;
-  return words.some((word) => word.startsWith(term.raw) || withinOneEdit(term.raw, word));
+  if (term.quoted || term.raw.length < 5 || /^#?\d+$/.test(term.raw)) return false;
+  return words.some((word) => withinOneEdit(term.raw, word));
 }
 
 interface PullSearchFields {
   title: string;
   compactTitle: string;
+  titleWords: string[];
+  repoShort: string;
+  repoWords: string[];
+  scope: string | null;
   meta: string;
   compactMeta: string;
   metaWords: string[];
   filesJoined: string;
   compactFiles: string;
+  fileWords: string[];
   body: string;
   compactBody: string;
+  bodyWords: string[];
   full: string;
   compactFull: string;
+  fullWords: string[];
 }
 
 function pullFields(pull: PullRequest): PullSearchFields {
   const title = pull.title.toLowerCase();
-  const meta = `${title} ${pull.repository.nameWithOwner.toLowerCase()} #${pull.number} ${(pull.author?.login ?? '').toLowerCase()} ${pull.headRefName.toLowerCase()} ${pull.baseRefName.toLowerCase()}`;
-  const filesJoined = (pull.filePaths ?? []).join(' ').toLowerCase();
-  const body = (pull.bodyExcerpt ?? '').toLowerCase();
+  const repoFull = pull.repository.nameWithOwner;
+  const repoShort = (repoFull.split('/').at(-1) ?? repoFull).toLowerCase();
+  const scope = conventionalScope(pull.title);
+  const metaRaw = `${pull.title} ${repoFull} #${pull.number} ${pull.author?.login ?? ''} ${pull.headRefName} ${pull.baseRefName}`;
+  const meta = metaRaw.toLowerCase();
+  const filesRaw = (pull.filePaths ?? []).join(' ');
+  const filesJoined = filesRaw.toLowerCase();
+  const bodyRaw = pull.bodyExcerpt ?? '';
+  const body = bodyRaw.toLowerCase();
   const full = `${meta}${filesJoined === '' ? '' : ` ${filesJoined}`}${body === '' ? '' : ` ${body}`}`;
-  const metaWords = meta.split(/[^a-z0-9]+/).filter((word) => word.length >= 3);
+
+  const titleWords = extractWords(pull.title);
+  const repoWords = extractWords(repoFull);
+  const metaWords = extractWords(metaRaw);
+  const fileWords = filesRaw === '' ? [] : extractWords(filesRaw);
+  const bodyWords = bodyRaw === '' ? [] : extractWords(bodyRaw);
+  const fullWords = [...metaWords, ...fileWords, ...bodyWords];
+
   return {
     title,
     compactTitle: compactText(title),
+    titleWords,
+    repoShort,
+    repoWords,
+    scope,
     meta,
     compactMeta: compactText(meta),
     metaWords,
     filesJoined,
     compactFiles: compactText(filesJoined),
+    fileWords,
     body,
     compactBody: compactText(body),
+    bodyWords,
     full,
     compactFull: compactText(full),
+    fullWords,
   };
 }
 
 function clauseHardPass(pull: PullRequest, clause: FilterClause, fields: PullSearchFields, isStacked: boolean, now: number): boolean {
   if (clause.qualifiers.some((qualifier) => !matchesQualifier(pull, qualifier, isStacked, now))) return false;
   if (clause.negativeText.length === 0) return true;
-  return clause.negativeText.every((term) => !termInText(term, fields.full, fields.compactFull));
+  return clause.negativeText.every((term) => !termMatchesText(term, fields.fullWords, fields.full, fields.compactFull));
 }
 
 function evaluateClause(pull: PullRequest, clause: FilterClause, fields: PullSearchFields, isStacked: boolean, now: number): MatchEvaluation {
@@ -418,56 +472,74 @@ function evaluateClause(pull: PullRequest, clause: FilterClause, fields: PullSea
     if (numMatch != null && Number(numMatch[1]) === pull.number) return { score: 1_000, kind: 'exact' };
   }
 
-  // 2. Exact phrase in title
-  const phrase = terms.map((term) => term.raw).join(' ');
-  const phrasePos = fields.title.indexOf(phrase);
-  if (phrasePos >= 0) {
-    const boundary = isWordBoundaryMatch(fields.title, phrase) ? 60 : 0;
-    const prefix = phrasePos === 0 ? 30 : Math.max(0, 20 - Math.floor(phrasePos / 4));
-    const exactFull = fields.title === phrase ? 50 : 0;
-    return { score: 800 + exactFull + boundary + prefix, kind: 'exact' };
-  }
-
-  // 3 & 4. Every positive token in title (word-boundary hits rank above mid-word substring hits)
-  if (terms.every((term) => termInText(term, fields.title, fields.compactTitle))) {
-    const boundaryCount = terms.filter((term) => isWordBoundaryMatch(fields.title, term.raw)).length;
-    const allBoundaries = boundaryCount === terms.length;
-    const base = allBoundaries ? 650 : 550;
-    const posBonus = terms.reduce((sum, term) => {
-      const idx = fields.title.indexOf(term.raw);
-      return sum + (idx >= 0 ? Math.max(0, 15 - Math.floor(idx / 6)) : 0);
-    }, 0);
-    return { score: base + boundaryCount * 10 + Math.min(40, posBonus), kind: 'title' };
-  }
-
-  // 5. All positive tokens across title + repo + branch + author + #number
-  if (terms.every((term) => termInText(term, fields.meta, fields.compactMeta))) {
-    const inTitle = terms.filter((term) => termInText(term, fields.title, fields.compactTitle)).length;
-    return { score: 400 + inTitle * 30, kind: 'meta' };
-  }
-
-  // 6. All positive tokens once touched file paths are included
-  if (fields.filesJoined !== '') {
-    const metaAndFiles = `${fields.meta} ${fields.filesJoined}`;
-    const compactMetaAndFiles = `${fields.compactMeta}${fields.compactFiles}`;
-    if (terms.every((term) => termInText(term, metaAndFiles, compactMetaAndFiles))) {
-      const matchedFile = (pull.filePaths ?? []).find((path) => {
-        const lower = path.toLowerCase();
-        const compact = compactText(lower);
-        return terms.some((term) => termInText(term, lower, compact));
-      });
-      return { score: 300, kind: 'file', matchedFile };
+  // 2. Exact repo short name (e.g. searching `ori` -> `OpenRouterIncubator/ori`) or exact conventional scope (`fix(ori):`)
+  if (terms.length === 1 && !terms[0]!.quoted) {
+    const token = terms[0]!.raw;
+    const isExactRepo = fields.repoShort === token;
+    const isExactScope = fields.scope === token;
+    if (isExactRepo || isExactScope) {
+      return { score: (isExactRepo ? 940 : 900) + (isExactRepo && isExactScope ? 20 : 0), kind: 'exact' };
     }
   }
 
-  // 7. All positive tokens once PR body excerpt is included
-  if (fields.body !== '' && terms.every((term) => termInText(term, fields.full, fields.compactFull))) {
-    const inTitle = terms.filter((term) => termInText(term, fields.title, fields.compactTitle)).length;
-    return { score: 200 + inTitle * 20, kind: 'body' };
+  // 3. Exact word-boundary phrase in title (e.g. `retry Ori setup` or `Popover icon fix`)
+  const phrase = terms.map((term) => term.raw).join(' ');
+  if (isWordBoundaryMatch(fields.title, phrase)) {
+    const phrasePos = fields.title.indexOf(phrase);
+    const prefix = phrasePos === 0 ? 30 : Math.max(0, 20 - Math.floor(Math.max(0, phrasePos) / 4));
+    const exactFull = fields.title === phrase ? 40 : 0;
+    return { score: 840 + exactFull + prefix, kind: 'exact' };
   }
 
-  // 8. Typo-tolerant 1-edit / prefix fuzzy fallback on title, repo, branch, author
-  if (terms.every((term) => termInText(term, fields.meta, fields.compactMeta) || fuzzyMatchesWords(term, fields.metaWords))) {
+  // 4. Every positive token matches at a word start in the title
+  if (terms.every((term) => termStartsWord(term, fields.titleWords, fields.title))) {
+    const exactWords = terms.filter((term) => fields.titleWords.includes(term.raw)).length;
+    const posBonus = terms.reduce((sum, term) => {
+      const idx = fields.title.indexOf(term.raw);
+      return sum + (idx >= 0 ? Math.max(0, 12 - Math.floor(idx / 6)) : 0);
+    }, 0);
+    return { score: 700 + exactWords * 15 + Math.min(35, posBonus), kind: 'title' };
+  }
+
+  // 5. Every positive token matches at a word start across title + repo + branch + base + author
+  if (terms.every((term) => termStartsWord(term, fields.metaWords, fields.meta))) {
+    const hitsRepoExact = terms.some((term) => fields.repoShort === term.raw) ? 80 : 0;
+    const inTitle = terms.filter((term) => termStartsWord(term, fields.titleWords, fields.title)).length;
+    return { score: 560 + hitsRepoExact + inTitle * 25, kind: 'meta' };
+  }
+
+  // 6. Mid-word / compact match in title or metadata (only for tokens >= 5 chars or quoted phrases)
+  if (terms.every((term) => termMatchesText(term, fields.titleWords, fields.title, fields.compactTitle))) {
+    return { score: 480, kind: 'title' };
+  }
+  if (terms.every((term) => termMatchesText(term, fields.metaWords, fields.meta, fields.compactMeta))) {
+    return { score: 420, kind: 'meta' };
+  }
+
+  // 7. Touched file paths match (word-start for short tokens, substring allowed for >= 5 chars)
+  if (fields.filesJoined !== '') {
+    const combinedWords = [...fields.metaWords, ...fields.fileWords];
+    const combinedText = `${fields.meta} ${fields.filesJoined}`;
+    const combinedCompact = `${fields.compactMeta}${fields.compactFiles}`;
+    if (terms.every((term) => termMatchesText(term, combinedWords, combinedText, combinedCompact))) {
+      const matchedFile = (pull.filePaths ?? []).find((path) => {
+        const lower = path.toLowerCase();
+        const words = extractWords(path);
+        const compact = compactText(lower);
+        return terms.some((term) => termMatchesText(term, words, lower, compact));
+      });
+      return { score: 320, kind: 'file', matchedFile };
+    }
+  }
+
+  // 8. PR body excerpt match (exact word match for <=3-char tokens so `ori` never matches `original`/`origin` in prose)
+  if (fields.body !== '' && terms.every((term) => termMatchesText(term, fields.fullWords, fields.full, fields.compactFull, false, true))) {
+    const inTitle = terms.filter((term) => termStartsWord(term, fields.titleWords, fields.title)).length;
+    return { score: 220 + inTitle * 20, kind: 'body' };
+  }
+
+  // 9. Typo-tolerant 1-edit fuzzy fallback on title/repo/branch/author (tokens >= 5 chars only)
+  if (terms.every((term) => termMatchesText(term, fields.metaWords, fields.meta, fields.compactMeta) || fuzzyMatchesWords(term, fields.metaWords))) {
     return { score: 120, kind: 'fuzzy' };
   }
 
@@ -503,7 +575,7 @@ export function evaluateMatch(
   const now = options.now ?? Date.now();
   const local = evaluateLocalMatch(pull, query, isStacked, now);
   if (local.score > 0) return local;
-  const threshold = options.semanticThreshold ?? 0.6;
+  const threshold = options.semanticThreshold ?? 0.7;
   const ai = options.semanticScore;
   if (ai != null && ai >= threshold && passesHardConstraints(pull, query, isStacked, now)) {
     return { score: 50 + ai * 49, kind: 'ai' };
@@ -516,7 +588,8 @@ export function highlightTitleHtml(title: string, query: FilterQuery, escapeHtml
   const needles = [...new Set(query.positiveText.map((term) => term.raw).filter((term) => term.length >= 2 && !/^#?\d+$/.test(term)))];
   if (needles.length === 0) return escapeHtml(title);
   needles.sort((left, right) => right.length - left.length);
-  const pattern = new RegExp(`(${needles.map(escapeRegExp).join('|')})`, 'gi');
+  const parts = needles.map((term) => (term.length <= SHORT_WORD_START_LIMIT ? `\\b${escapeRegExp(term)}` : escapeRegExp(term)));
+  const pattern = new RegExp(`(${parts.join('|')})`, 'gi');
   return title
     .split(pattern)
     .map((part, index) => (index % 2 === 1 ? `<mark class="filter-hit">${escapeHtml(part)}</mark>` : escapeHtml(part)))

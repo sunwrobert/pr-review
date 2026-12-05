@@ -27,7 +27,8 @@ import { Layout, type LayoutPreset } from './layout';
 import { Lightbox, collectMedia } from './lightbox';
 import { enableWindowDrag } from './window-drag';
 import { enableTooltips } from './tooltip';
-import { groupPulls, type PullGroup } from './grouping';
+import { GROUP_MODE_LABELS, groupPullsBy, nextGroupMode, parseGroupMode, type GroupMode, type PullGroup } from './grouping';
+import { translateNaturalFilter } from './nl-filter';
 import { adoptImages, imageUrlsInHtml, preloadImages } from './image-cache';
 import { routeLinksToBrowser } from './external-links';
 import { SEMANTIC_MATCH_THRESHOLD, semanticMatches } from './semantic-search';
@@ -259,10 +260,13 @@ function loadDiff(pull: PullRequest): Promise<ParsedFile[]> {
   return pending;
 }
 
-const SEMANTIC_DEBOUNCE_MS = 400;
-const SEMANTIC_MIN_CHARS = 3;
+const SEMANTIC_DEBOUNCE_MS = 350;
+const SEMANTIC_MIN_CHARS = 4;
 let semanticQuery = '';
 let semanticScores = new Map<string, number>();
+let translatedRaw = '';
+let translatedFilterQuery: FilterQuery | null = null;
+let translatedLabel = '';
 let semanticError: string | null = null;
 let isSemanticLoading = false;
 let semanticTimer: number | undefined;
@@ -277,6 +281,11 @@ function currentFilterQuery(): FilterQuery {
     parsedFilterCache = parseFilterQuery(state.filter);
   }
   return parsedFilterCache;
+}
+
+/** Active translated query when local search had 0 hits and NL->filter translation produced an exact structured filter. */
+function activeTranslatedQuery(): FilterQuery | null {
+  return translatedFilterQuery != null && translatedRaw === state.filter.trim().toLowerCase() ? translatedFilterQuery : null;
 }
 
 let matchInfoById = new Map<string, MatchEvaluation>();
@@ -296,29 +305,30 @@ function renderFilterCount(pulls: readonly PullRequest[], query: FilterQuery): v
   if (dom.filterClear.hidden !== !hasQuery) dom.filterClear.hidden = !hasQuery;
   if (!hasQuery) return;
   const count = pulls.length;
+  const translated = activeTranslatedQuery();
   const isSemanticDone = isAiEnabled && query.semanticText !== '' && semanticQuery === query.semanticText && !isSemanticLoading;
   const aiAdded = isSemanticDone ? pulls.filter((pull) => matchInfoById.get(pull.id)?.kind === 'ai').length : 0;
-  const showSparkle = isAiEnabled && (isSemanticLoading || isSemanticDone);
-  const renderKey = `${count}:${showSparkle ? 1 : 0}`;
+  const usedAi = translated != null || aiAdded > 0 || isSemanticLoading;
+  const renderKey = `${count}:${usedAi ? 1 : 0}`;
   if (dom.filterCount.dataset.key !== renderKey) {
     dom.filterCount.dataset.key = renderKey;
-    dom.filterCount.innerHTML = showSparkle ? `${FILTER_AI_ICON}<span>${count}</span>` : String(count);
+    dom.filterCount.innerHTML = usedAi ? `${FILTER_AI_ICON}<span>${count}</span>` : String(count);
   }
   dom.filterCount.classList.toggle('is-empty', count === 0 && !isSemanticLoading);
-  dom.filterCount.classList.toggle('is-ai', aiAdded > 0 || isSemanticLoading);
-  dom.filterCount.classList.toggle('is-ai-checked', isSemanticDone && aiAdded === 0 && semanticError == null);
+  dom.filterCount.classList.toggle('is-ai', usedAi);
+  dom.filterCount.classList.toggle('is-ai-checked', false);
   dom.filterCount.classList.toggle('is-ai-error', semanticError != null && !isSemanticLoading);
   const title = isSemanticLoading
-    ? `Searching with Jev AI… (${count} local match${count === 1 ? '' : 'es'} so far)`
-    : semanticError != null && isAiEnabled
-      ? `${count} local match${count === 1 ? '' : 'es'} · Jev AI failed: ${semanticError}`
-      : aiAdded > 0
-        ? `${count} matching PR${count === 1 ? '' : 's'} (${count - aiAdded} local + ${aiAdded} AI · sorted by match strength)`
-        : isSemanticDone
-          ? count === 0
-            ? 'No matching PRs (checked with Jev AI)'
-            : `${count} matching PR${count === 1 ? '' : 's'} (checked with Jev AI · sorted by match strength)`
-          : `${count === 0 ? 'No matching PRs' : `${count} matching PR${count === 1 ? '' : 's'}`}${isAiEnabled ? '' : ' · local filter (OR, -exclude, file:, lines:<100, age:<2d, is:ready/draft/failing, repo:, author:)'}`;
+    ? 'Interpreting search with AI…'
+    : translated != null
+      ? `${count} matching PR${count === 1 ? '' : 's'} · AI filter: ${translated.raw}${translatedLabel !== '' ? ` (${translatedLabel})` : ''}`
+      : semanticError != null && isAiEnabled
+        ? `No local matches · AI fallback failed: ${semanticError}`
+        : aiAdded > 0
+          ? `${count} conceptual match${count === 1 ? '' : 'es'} via Jev AI`
+          : count === 0
+            ? 'No matching PRs'
+            : `${count} exact/local match${count === 1 ? '' : 'es'} (sorted by relevance)`;
   if (dom.filterCount.dataset.tip !== title) dom.filterCount.dataset.tip = title;
 }
 
@@ -335,6 +345,9 @@ function clearFilterInput(): void {
   if (dom.filter.value === '' && state.filter === '') return;
   dom.filter.value = '';
   state.filter = '';
+  translatedRaw = '';
+  translatedFilterQuery = null;
+  translatedLabel = '';
   semanticError = null;
   scheduleSemanticSearch();
   invalidateList();
@@ -342,13 +355,31 @@ function clearFilterInput(): void {
   renderSearchState();
 }
 
+/**
+ * Precision-first AI fallback: NEVER runs when local search already found exact/local matches (so searches like
+ * `Ori` or `mission-control` stay crisp with zero noise). On 0 local hits, runs 1 fast LLM call to translate
+ * natural-language intent into exact qualifiers, falling back to Jev conceptual scoring only if still 0 hits.
+ */
 function scheduleSemanticSearch(): void {
   window.clearTimeout(semanticTimer);
   semanticAbort?.abort();
   semanticError = null;
   const query = currentFilterQuery();
-  const semanticText = query.semanticText;
-  if (!isAiEnabled || semanticText.length < SEMANTIC_MIN_CHARS) {
+  const rawLower = query.raw.toLowerCase();
+  if (translatedRaw !== rawLower) {
+    translatedRaw = '';
+    translatedFilterQuery = null;
+    translatedLabel = '';
+  }
+  if (!isAiEnabled || query.isEmpty || rawLower.length < SEMANTIC_MIN_CHARS || /^#?\d+$/.test(rawLower)) {
+    isSemanticLoading = false;
+    renderSearchState();
+    return;
+  }
+  // If local search already matched PRs, trust the exact local results — don't pollute them with loose AI hits.
+  const now = Date.now();
+  const localHits = listedPulls().some((pull) => evaluateLocalMatch(pull, query, stackSlots.has(pull.id), now).score > 0);
+  if (localHits) {
     isSemanticLoading = false;
     renderSearchState();
     return;
@@ -356,44 +387,49 @@ function scheduleSemanticSearch(): void {
   semanticTimer = window.setTimeout(() => {
     const controller = new AbortController();
     semanticAbort = controller;
-    // Only ask Jev about PRs that pass hard qualifiers/negations and haven't already matched locally.
-    const now = Date.now();
-    const candidates = listedPulls().filter(
-      (pull) => passesHardConstraints(pull, query, stackSlots.has(pull.id), now) && evaluateLocalMatch(pull, query, stackSlots.has(pull.id), now).score === 0,
-    );
-    if (candidates.length === 0) {
-      semanticQuery = semanticText;
-      semanticScores = new Map();
-      isSemanticLoading = false;
-      renderSearchState();
-      return;
-    }
     isSemanticLoading = true;
     renderSearchState();
-    void semanticMatches(semanticText, candidates, controller.signal, (partial) => {
-      if (controller.signal.aborted || currentFilterQuery().semanticText !== semanticText) return;
-      semanticQuery = semanticText;
-      semanticScores = partial;
-      renderList();
-    })
-      .then((scores) => {
-        if (controller.signal.aborted || currentFilterQuery().semanticText !== semanticText) return;
-        semanticQuery = semanticText;
-        semanticScores = scores;
-        semanticError = null;
-        renderList();
-      })
-      .catch((error: unknown) => {
+    const repos = [...new Set(listedPulls().map((pull) => repoName(pull)))];
+    void (async () => {
+      try {
+        // Step 1: 1-call NL -> structured filter translation (handles "ready ori prs from today", "small failing billing prs", etc.)
+        const translated = await translateNaturalFilter(query.raw, repos);
+        if (controller.signal.aborted || state.filter.trim().toLowerCase() !== rawLower) return;
+        if (translated.query !== '') {
+          const parsed = parseFilterQuery(translated.query);
+          const translatedNow = Date.now();
+          const hasTranslatedHits = !parsed.isEmpty && listedPulls().some((pull) => evaluateLocalMatch(pull, parsed, stackSlots.has(pull.id), translatedNow).score > 0);
+          if (hasTranslatedHits) {
+            translatedRaw = rawLower;
+            translatedFilterQuery = parsed;
+            translatedLabel = translated.explanation;
+            invalidateList();
+            renderList();
+            return;
+          }
+        }
+        // Step 2: purely conceptual query with 0 local/translated hits -> high-confidence Jev semantic rescue on recent PRs.
+        if (query.semanticText.length < SEMANTIC_MIN_CHARS) return;
+        const candidates = listedPulls().filter((pull) => passesHardConstraints(pull, query, stackSlots.has(pull.id), Date.now()));
+        if (candidates.length === 0) return;
+        await semanticMatches(query.semanticText, candidates, controller.signal, (partial) => {
+          if (controller.signal.aborted || currentFilterQuery().semanticText !== query.semanticText) return;
+          semanticQuery = query.semanticText;
+          semanticScores = partial;
+          invalidateList();
+          renderList();
+        });
+      } catch (error) {
         if (controller.signal.aborted) return;
         semanticError = errorMessage(error).split('\n')[0] ?? 'unknown error';
-        console.warn('semantic search failed', semanticError);
-      })
-      .finally(() => {
+        console.warn('AI filter fallback failed', semanticError);
+      } finally {
         if (semanticAbort === controller) {
           isSemanticLoading = false;
           renderSearchState();
         }
-      });
+      }
+    })();
   }, SEMANTIC_DEBOUNCE_MS);
 }
 
@@ -420,7 +456,7 @@ function invalidateList(): void {
 }
 
 function currentListKey(): string {
-  return [listVersion, leaving.size, pastedOrder?.numbers.length ?? -1, listedPulls(), state.filter, state.smartFilter, state.sortOrder, isGrouped, groups, semanticQuery, semanticScores, aiResults.size, collapsedGroups.size].map((part) => (typeof part === 'object' ? objectId(part) : String(part))).join('|');
+  return [listVersion, leaving.size, pastedOrder?.numbers.length ?? -1, listedPulls(), state.filter, translatedFilterQuery?.raw ?? '', state.smartFilter, state.sortOrder, groupMode, semanticQuery, semanticScores, aiResults.size, collapsedGroups.size].map((part) => (typeof part === 'object' ? objectId(part) : String(part))).join('|');
 }
 
 const objectIds = new WeakMap<object, number>();
@@ -449,8 +485,8 @@ function computeLists(): void {
   listCacheKey = key;
   const pulls = listedPulls();
   stackSlots = findStacks(pulls);
-  const query = currentFilterQuery();
-  const needle = query.raw.toLowerCase();
+  const effectiveQuery = activeTranslatedQuery() ?? currentFilterQuery();
+  const needle = effectiveQuery.raw.toLowerCase();
   const now = Date.now();
   const pasted = new Set(pastedOrder?.numbers ?? []);
   const nextMatches = new Map<string, MatchEvaluation>();
@@ -463,11 +499,11 @@ function computeLists(): void {
           ? isTested(pull)
           : matchesSmartFilter(pull, state.smartFilter, now));
     if (!passesSmart) return false;
-    if (query.isEmpty) return true;
-    const evaluation = evaluateMatch(pull, query, {
+    if (effectiveQuery.isEmpty) return true;
+    const evaluation = evaluateMatch(pull, effectiveQuery, {
       isStacked: stackSlots.has(pull.id),
       now,
-      semanticScore: semanticScoreFor(pull, query),
+      semanticScore: semanticScoreFor(pull, effectiveQuery),
       semanticThreshold: SEMANTIC_MATCH_THRESHOLD,
     });
     if (evaluation.score <= 0) return false;
@@ -477,7 +513,7 @@ function computeLists(): void {
   matchInfoById = nextMatches;
   const baseRanked = sortPulls(matching, state.sortOrder, now, aiScoreFor);
   // Exact and title matches always sort ahead of branch/file/body/fuzzy/AI matches; ties keep the chosen sort order.
-  const isRelevanceSorted = query.positiveText.length > 0;
+  const isRelevanceSorted = effectiveQuery.positiveText.length > 0;
   const ranked = !isRelevanceSorted
     ? baseRanked
     : [...baseRanked].sort((left, right) => (nextMatches.get(right.id)?.score ?? 0) - (nextMatches.get(left.id)?.score ?? 0));
@@ -486,8 +522,8 @@ function computeLists(): void {
       ? withLeaving(applyPastedOrder(orderByStacks(ranked, stackSlots), pastedOrder))
       : isRelevanceSorted
         ? withLeaving(ranked)
-        : orderByStacks(stableOrder.apply(withLeaving(ranked), [state.kind, state.smartFilter, state.sortOrder, needle, isGrouped].join('|')), stackSlots);
-  visibleCache = !isGrouped || groups.length === 0 ? filteredCache : listSections(filteredCache).flatMap((section) => (section.group != null && collapsedGroups.has(section.group.id) ? [] : section.pulls));
+        : orderByStacks(stableOrder.apply(withLeaving(ranked), [state.kind, state.smartFilter, state.sortOrder, needle, groupMode].join('|')), stackSlots);
+  visibleCache = groupMode === 'off' ? filteredCache : listSections(filteredCache).flatMap((section) => (section.group != null && collapsedGroups.has(section.group.id) ? [] : section.pulls));
 }
 
 function filteredPulls(): PullRequest[] {
@@ -630,66 +666,15 @@ function renderCounts(): void {
   });
 }
 
-const GROUPS_CACHE_KEY = 'jevGroups.v2';
-let isGrouped = localStorage.getItem('grouped') === '1';
-let groups: PullGroup[] = [];
-let groupsSignature = '';
-let isGrouping = false;
+let groupMode: GroupMode = parseGroupMode(localStorage.getItem('grouped'));
 const collapsedGroups = new Set<string>(JSON.parse(localStorage.getItem('collapsedGroups') ?? '[]') as string[]);
 
-function pullsSignature(pulls: readonly PullRequest[]): string {
-  return pulls.map((pull) => pull.id).sort().join(',');
-}
-
-function loadCachedGroups(pulls: readonly PullRequest[]): void {
-  try {
-    const cached = JSON.parse(localStorage.getItem(GROUPS_CACHE_KEY) ?? 'null') as { signature: string; groups: PullGroup[] } | null;
-    if (cached?.signature === pullsSignature(pulls)) {
-      groups = cached.groups;
-      groupsSignature = cached.signature;
-    }
-  } catch {
-    groups = [];
-  }
-}
-
-async function ensureGroups(isUserInitiated = false): Promise<void> {
-  const signature = pullsSignature(state.pulls);
-  if (!isGrouped || !isAiEnabled || isGrouping || signature === groupsSignature || state.pulls.length < 2) return;
-  loadCachedGroups(state.pulls);
-  if (groupsSignature === signature) return renderList();
-  isGrouping = true;
-  renderList();
-  try {
-    groups = await groupPulls(state.pulls);
-    groupsSignature = signature;
-    localStorage.setItem(GROUPS_CACHE_KEY, JSON.stringify({ signature, groups }));
-    if (isUserInitiated) toast(`Grouped related work into ${groups.length} group${groups.length === 1 ? '' : 's'}`);
-  } catch (error) {
-    if (isUserInitiated) toast(`Grouping failed: ${errorMessage(error)}`, true);
-    else console.warn('background regroup failed', errorMessage(error));
-  } finally {
-    isGrouping = false;
-    renderList();
-  }
-}
-
 function toggleGrouping(): void {
-  if (!isAiEnabled) {
-    toast('Grouping needs OPENROUTER_API_KEY.', true);
-    return;
-  }
-  isGrouped = !isGrouped;
-  localStorage.setItem('grouped', isGrouped ? '1' : '0');
+  groupMode = nextGroupMode(groupMode);
+  localStorage.setItem('grouped', groupMode);
+  invalidateList();
   renderList();
-  if (!isGrouped) toast('Grouping off');
-  void ensureGroups(true);
-}
-
-function averageReadiness(pulls: PullRequest[]): number {
-  const now = Date.now();
-  const scores = pulls.map((pull) => aiScoreFor(pull) ?? (isReady(pull) ? 0.6 : 0.2) - Math.min(0.2, (now - Date.parse(pull.updatedAt)) / 8.64e8));
-  return scores.reduce((total, score) => total + score, 0) / Math.max(1, scores.length);
+  toast(groupMode === 'off' ? 'Grouping off' : `Grouped by ${GROUP_MODE_LABELS[groupMode].toLowerCase()}`);
 }
 
 interface ListSection {
@@ -711,29 +696,14 @@ function pastedSections(pulls: PullRequest[], order: PastedOrder): ListSection[]
 
 function listSections(pulls: PullRequest[]): ListSection[] {
   if (pastedOrder != null) return pastedSections(pulls, pastedOrder);
-  if (!isGrouped || groups.length === 0) return [{ group: null, pulls }];
-  const averages = new Map<string, number>();
-  const averageFor = (section: ListSection): number => {
-    const id = section.group?.id ?? '';
-    const cached = averages.get(id);
-    if (cached != null) return cached;
-    const value = averageReadiness(section.pulls);
-    averages.set(id, value);
-    return value;
-  };
-  const order = new Map(pulls.map((pull, index) => [pull.id, index]));
-  const assigned = new Set<string>();
-  const sections = groups
-    .map((group): ListSection => {
-      const members = group.pullIds.filter((id) => order.has(id)).sort((left, right) => (order.get(left) ?? 0) - (order.get(right) ?? 0));
-      members.forEach((id) => assigned.add(id));
-      return { group, pulls: members.map((id) => pulls[order.get(id) ?? 0] as PullRequest) };
-    })
-    .filter((section) => section.pulls.length > 0)
-    .sort((left, right) => averageFor(right) - averageFor(left));
-  const rest = pulls.filter((pull) => !assigned.has(pull.id));
-  if (rest.length > 0) sections.push({ group: { id: 'ungrouped', label: 'Other', pullIds: rest.map((pull) => pull.id) }, pulls: rest });
-  return sections;
+  if (groupMode === 'off') return [{ group: null, pulls }];
+  const byId = new Map(pulls.map((pull) => [pull.id, pull]));
+  return groupPullsBy(pulls, groupMode, mostCommonRepo())
+    .map((group): ListSection => ({
+      group,
+      pulls: group.pullIds.map((id) => byId.get(id)).filter((pull): pull is PullRequest => pull != null),
+    }))
+    .filter((section) => section.pulls.length > 0);
 }
 
 function groupHeader(section: ListSection): string {
@@ -749,7 +719,6 @@ function groupHeader(section: ListSection): string {
 
 const ROW_HEIGHT = 40;
 const GROUP_ROW_HEIGHT = 34;
-const STATUS_ROW_HEIGHT = 34;
 const virtualList = new VirtualList(dom.list);
 
 /** Stack rail classes: which neighbours in the list belong to the same stack, so the rail joins them. */
@@ -843,11 +812,9 @@ function renderList(): void {
   const pulls = filteredPulls();
   const primaryRepo = mostCommonRepo();
   const sections = listSections(pulls);
-  const query = currentFilterQuery();
-  const needle = query.raw.toLowerCase();
+  const query = activeTranslatedQuery() ?? currentFilterQuery();
+  const needle = currentFilterQuery().raw.toLowerCase();
   const rows: VirtualRow[] = [];
-  const note = !isGrouped ? '' : isGrouping ? '<span class="spinner"></span>Grouping related work…' : groups.length === 0 ? 'No groups yet · press T again or run “Regroup”' : '';
-  if (note !== '') rows.push({ key: 'status', height: STATUS_ROW_HEIGHT, render: () => `<li data-key="status" class="group-status">${note}</li>` });
   for (const section of sections) {
     const group = section.group;
     if (group != null) rows.push({ key: `group:${group.id}`, height: GROUP_ROW_HEIGHT, render: () => groupHeader(section).replace('<li ', `<li data-key="group:${escapeHtml(group.id)}" `) });
@@ -857,12 +824,15 @@ function renderList(): void {
       rows.push({ key: pull.id, height: ROW_HEIGHT, render: () => rowHtml(pull, primaryRepo, query, stackClass) });
     });
   }
-  dom.list.classList.toggle('grouped', isGrouped && groups.length > 0);
+  dom.list.classList.toggle('grouped', groupMode !== 'off');
   virtualList.setRows(rows);
-  renderFilterCount(pulls, query);
+  renderFilterCount(pulls, currentFilterQuery());
   renderListEmpty(pulls.length, needle);
   virtualList.highlightKey(pulls.some((pull) => pull.id === state.selectedId) ? state.selectedId : null);
-  document.getElementById('toggle-grouping')?.classList.toggle('active', isGrouped);
+  const groupBtn = document.getElementById('toggle-grouping');
+  groupBtn?.classList.toggle('active', groupMode !== 'off');
+  const groupLabel = document.getElementById('grouping-label');
+  if (groupLabel != null) groupLabel.textContent = GROUP_MODE_LABELS[groupMode];
   renderCounts();
   renderSmartCounts();
   renderBulkBar();
@@ -2180,7 +2150,6 @@ function refresh(kind: QueueKind, isForced = false): Promise<void> {
       renderCounts();
       if (kind === state.kind) applyQueue(merged);
       if (kind === state.kind) void scoreWithJev(merged);
-      if (kind === state.kind) void ensureGroups();
       const mergePass = loadMergeStates(merged)
         .catch((error: unknown) => console.warn('merge states failed', errorMessage(error)))
         .finally(() => {
@@ -2464,9 +2433,7 @@ function switchKind(kind: QueueKind, restoreId: string | null = null): void {
   if (first != null) void select(first, restoreId == null ? 'jump' : 'none');
   void scoreWithJev(state.pulls);
   renderRefreshStatus();
-  groupsSignature = '';
   stableOrder.reset();
-  void ensureGroups();
   void refresh(kind);
 }
 
@@ -3099,7 +3066,11 @@ function clearFiltersFor(pull: PullRequest): void {
     state.smartFilter = 'all';
     localStorage.setItem('smartFilter', state.smartFilter);
   }
-  groups.filter((group) => collapsedGroups.has(group.id) && group.pullIds.includes(pull.id)).forEach((group) => collapsedGroups.delete(group.id));
+  listSections(filteredPulls()).forEach((section) => {
+    if (section.group != null && collapsedGroups.has(section.group.id) && section.pulls.some((candidate) => candidate.id === pull.id)) {
+      collapsedGroups.delete(section.group.id);
+    }
+  });
   invalidateList();
   renderList();
 }
@@ -3807,8 +3778,7 @@ const COMMANDS: Command[] = [
   { id: 'paste-order', section: 'Filter', title: 'Show only a pasted list of PRs (just ⌘V anywhere outside a text box)', aliases: 'paste order ranking priority report clipboard', keys: ['⇧o'], run: () => void navigator.clipboard.readText().then((text) => applyPastedText(text) || toast('No PR numbers found on the clipboard', true), () => toast('Press ⌘V to paste your list', true)) },
   { id: 'paste-order-clear', section: 'Filter', title: 'Clear pasted list (show every PR again)', aliases: 'reset sort pasted order', keys: ['⌥⌫', 'esc'], run: () => { setPastedOrder(null); toast('Showing every PR again'); }, isEnabled: () => pastedOrder != null && state.checkedIds.size === 0 },
   { id: 'filter-clear', section: 'Filter', title: 'Clear text filter', aliases: 'reset search filter', keys: ['esc'], run: clearFilterInput, isEnabled: () => state.filter.trim() !== '' && state.checkedIds.size === 0 && pastedOrder == null },
-  { id: 'group', section: 'Filter', title: 'Group related work', aliases: 'cluster effort category batch smart group', keys: ['⇧t'], run: toggleGrouping },
-  { id: 'regroup', section: 'Filter', title: 'Regroup', aliases: 'refresh groups cluster', keys: [], run: () => { groupsSignature = ''; localStorage.removeItem(GROUPS_CACHE_KEY); void ensureGroups(true); } },
+  { id: 'group', section: 'Filter', title: 'Cycle grouping (Repo / Area / Status / Off)', aliases: 'cluster effort category batch group repo area status', keys: ['⇧t'], run: toggleGrouping },
   { id: 'sort', section: 'Filter', title: 'Cycle sort (smart / updated / smallest)', aliases: 'order', keys: ['⇧s'], run: cycleSortOrder },
 
   { id: 'visual', section: 'Select', title: 'Visual select mode (vim V)', aliases: 'multi range bulk vim', keys: ['⇧v'], run: toggleVisualMode, isEnabled: hasPull },
@@ -4126,7 +4096,6 @@ void isReadinessAvailable().then((isAvailable) => {
   isAiEnabled = isAvailable;
   renderAiStatus();
   if (isAvailable) void scoreWithJev(state.pulls);
-  if (isAvailable) void ensureGroups();
 });
 
 const checkForUpdates = startAutoUpdate({

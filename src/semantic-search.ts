@@ -15,7 +15,9 @@ interface SystemOneResponse {
 
 /** <= 32 so every Decisions provider (OpenAI, Respan, Tev1) accepts the batch without rejecting on question count. */
 export const SEMANTIC_BATCH_SIZE = 24;
-export const SEMANTIC_MATCH_THRESHOLD = 0.6;
+/** High precision floor so AI rescue only surfaces clearly relevant PRs when local search found nothing. */
+export const SEMANTIC_MATCH_THRESHOLD = 0.75;
+const SEMANTIC_MAX_CANDIDATES = 120;
 const SEMANTIC_CONCURRENCY = 4;
 const MAX_TITLE_CHARS = 140;
 const MAX_EXCERPT_CHARS = 220;
@@ -118,7 +120,7 @@ export async function semanticMatches(
   const scores = new Map<string, number>();
   if (pulls.length === 0) return scores;
 
-  const ordered = orderCandidatesForQuery(query, pulls);
+  const ordered = orderCandidatesForQuery(query, pulls).slice(0, SEMANTIC_MAX_CANDIDATES);
   const batches = Array.from({ length: Math.ceil(ordered.length / SEMANTIC_BATCH_SIZE) }, (_, index) => ordered.slice(index * SEMANTIC_BATCH_SIZE, (index + 1) * SEMANTIC_BATCH_SIZE));
   const work = [...batches];
   let successes = 0;
