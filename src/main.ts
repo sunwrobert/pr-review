@@ -29,7 +29,7 @@ import { enableWindowDrag } from './window-drag';
 import { enableTooltips } from './tooltip';
 import { GROUP_MODE_LABELS, groupPullsBy, nextGroupMode, parseGroupMode, type GroupMode, type PullGroup } from './grouping';
 import { translateNaturalFilter } from './nl-filter';
-import { adoptImages, imageUrlsInHtml, preloadImages } from './image-cache';
+import { adoptImages, hydratePrivateImages, imageUrlsInHtml, preloadImages } from './image-cache';
 import { routeLinksToBrowser } from './external-links';
 import { SEMANTIC_MATCH_THRESHOLD, semanticMatches } from './semantic-search';
 import { VirtualList, type VirtualRow } from './virtual-list';
@@ -1026,6 +1026,7 @@ function renderThreads(section: HTMLElement, threads: ReviewThread[]): void {
   section.innerHTML = `<div class="conversation-head"><span>${open.length === 0 ? 'Review threads' : `Open threads <span class="thread-count">${open.length}</span>`}</span>${resolved > 0 ? `<button type="button" class="link-button" data-toggle-resolved>${showResolvedThreads ? 'Hide' : 'Show'} ${resolved} resolved</button>` : ''}</div>
     <div class="thread-list">${shown.length === 0 ? '<p class="muted thread-empty">All threads resolved.</p>' : shown.map(threadHtml).join('')}</div>`;
   clampLongComments(section);
+  hydratePrivateImages(section);
   void hydrateMermaid(section);
 }
 
@@ -1215,6 +1216,7 @@ function renderConversation(container: Element, items: ConversationItem[]): void
   if (isFirstRender) list.classList.add('fade-in');
   preloadImages(imageUrlsInHtml(visible.map((item) => item.html).join('')));
   clampLongComments(list);
+  hydratePrivateImages(list);
   void hydrateMermaid(list);
 }
 
@@ -1462,6 +1464,7 @@ function renderDetail(pull: PullRequest): void {
         const previousBody = previousDescription?.querySelector('.markdown');
         if (previousBody?.getAttribute('data-body') === html) adoptImages([previousBody], [target]);
         else target.classList.add('fade-in');
+        hydratePrivateImages(target);
         void hydrateMermaid(target);
       }
     },
@@ -2270,6 +2273,7 @@ function refreshSelectedInPlace(pull: PullRequest, previousHeadOid?: string): vo
       const next = descriptionHtml(details.bodyHtml);
       if (target.getAttribute('data-body') !== next) {
         patchHtml(target, next);
+        hydratePrivateImages(target);
         void hydrateMermaid(target);
       }
     }

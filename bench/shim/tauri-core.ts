@@ -165,6 +165,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     return 'dequeued';
   },
   open_in_browser: (args) => { (window as unknown as { __opened: string[] }).__opened = [...((window as unknown as { __opened?: string[] }).__opened ?? []), String(args.url)]; return undefined; },
+  github_image: () => 'data:image/svg+xml;base64,' + btoa('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="120"><rect width="100%" height="100%" fill="#4a7"/></svg>'),
   reset_connections: () => undefined,
 };
 

@@ -3,6 +3,8 @@ export type MediaKind = 'image' | 'video' | 'html' | 'svg';
 export interface MediaItem {
   kind: MediaKind;
   url: string;
+  /** External HTTPS URL for the "Open" button when `url` is a local `blob:` URL hydrated from a private GitHub repo. */
+  openUrl?: string;
   label: string;
   source: HTMLElement;
   svgHtml?: string;
@@ -46,11 +48,13 @@ export function collectMedia(root: HTMLElement): MediaItem[] {
       return;
     }
     if (element instanceof HTMLImageElement) {
-      if (element.closest('.avatar, .byline') != null || !isHttps(element.src) || element.classList.contains('emoji')) return;
+      const originalSrc = element.dataset.originalSrc;
+      const isHydratedBlob = element.src.startsWith('blob:') && originalSrc != null && isHttps(originalSrc);
+      if (element.closest('.avatar, .byline') != null || (!isHttps(element.src) && !isHydratedBlob) || element.classList.contains('emoji')) return;
       const link = element.closest('a');
       const linked = link?.href != null ? linkKind(link.href) : null;
       if (linked === 'video' || linked === 'html') add({ kind: linked, url: link?.href ?? '', label: labelFor(element, 'Linked media'), source: element });
-      else add({ kind: 'image', url: element.currentSrc || element.src, label: labelFor(element, 'Image'), source: element });
+      else add({ kind: 'image', url: element.currentSrc || element.src, openUrl: originalSrc, label: labelFor(element, 'Image'), source: element });
       return;
     }
     if (element instanceof HTMLVideoElement) {
@@ -191,7 +195,8 @@ export class Lightbox {
 
   private openCurrent(): void {
     const item = this.items[this.index];
-    if (item != null && item.url !== '') this.openExternal(item.url);
+    const target = item?.openUrl ?? item?.url ?? '';
+    if (isHttps(target)) this.openExternal(target);
   }
 
   /** Remembered across opens and restarts: some people want the whole screenshot, some want it readable. */
@@ -238,7 +243,7 @@ export class Lightbox {
     previous?.style.removeProperty('height');
     this.counter.textContent = `${this.index + 1} / ${this.items.length}`;
     this.caption.textContent = item.label;
-    this.openButton.hidden = item.url === '';
+    this.openButton.hidden = !isHttps(item.openUrl ?? item.url);
     this.fitButton.hidden = item.kind !== 'image';
     this.dialog.classList.toggle('single', this.items.length < 2);
     this.stage.replaceChildren(this.createView(item));

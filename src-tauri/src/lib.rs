@@ -58,6 +58,9 @@ const QUEUE_LIVE_BATCH: usize = 50;
 const QUEUE_DETAIL_CACHE_LIMIT: usize = 2_000;
 const ETAG_CACHE_LIMIT: usize = 64;
 const ETAG_MAX_BODY_BYTES: usize = 2_000_000;
+const IMAGE_CACHE_LIMIT: usize = 64;
+const IMAGE_MAX_BYTES: usize = 12_000_000;
+const IMAGE_CACHE_MAX_ENTRY_BYTES: usize = 2_000_000;
 
 const MAX_MERGE_STATE_IDS: usize = 25;
 const MAX_CHECK_TARGETS: usize = 25;
@@ -1331,6 +1334,149 @@ async fn body(repo: String, number: u64) -> Result<String, String> {
     Ok(parsed["data"]["repository"]["pullRequest"]["bodyHTML"].as_str().unwrap_or("").to_string())
 }
 
+static IMAGE_CACHE: tokio::sync::Mutex<Option<std::collections::HashMap<String, (String, std::time::Instant)>>> = tokio::sync::Mutex::const_new(None);
+
+/// Parses `github.com/{owner}/{repo}/(blob|raw)/{rest}` or `raw.githubusercontent.com/{owner}/{repo}/{rest}` into (owner, repo, rest segments).
+/// Strictly rejects non-GitHub hosts so the user's GitHub token is never sent anywhere else.
+fn parse_github_file_url(raw: &str) -> Option<(String, String, Vec<String>)> {
+    let without_query = raw.split(['?', '#']).next()?;
+    let rest = if let Some(after) = without_query.strip_prefix("https://github.com/") {
+        let mut parts = after.split('/');
+        let owner = parts.next()?;
+        let repo = parts.next()?;
+        let kind = parts.next()?;
+        if !matches!(kind, "blob" | "raw") {
+            return None;
+        }
+        let tail: Vec<String> = parts.filter(|part| !part.is_empty()).map(str::to_string).collect();
+        (owner, repo, tail)
+    } else {
+        let after = without_query.strip_prefix("https://raw.githubusercontent.com/")?;
+        let mut parts = after.split('/');
+        let owner = parts.next()?;
+        let repo = parts.next()?;
+        let tail: Vec<String> = parts.filter(|part| !part.is_empty()).map(str::to_string).collect();
+        (owner, repo, tail)
+    };
+    if !is_safe_segment(rest.0) || !is_safe_segment(rest.1) || rest.2.len() < 2 {
+        return None;
+    }
+    // Strip optional `refs/heads/` prefix used by some raw URLs.
+    let tail = if rest.2.len() >= 4 && rest.2[0] == "refs" && rest.2[1] == "heads" {
+        rest.2[2..].to_vec()
+    } else {
+        rest.2
+    };
+    Some((rest.0.to_string(), rest.1.to_string(), tail))
+}
+
+fn image_mime_for_path(path: &str, header_ct: Option<&str>) -> Option<&'static str> {
+    if let Some(ct) = header_ct {
+        let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        match base.as_str() {
+            "image/webp" => return Some("image/webp"),
+            "image/png" => return Some("image/png"),
+            "image/jpeg" | "image/jpg" => return Some("image/jpeg"),
+            "image/gif" => return Some("image/gif"),
+            "image/avif" => return Some("image/avif"),
+            "image/svg+xml" => return Some("image/svg+xml"),
+            _ => {}
+        }
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".webp") { Some("image/webp") }
+    else if lower.ends_with(".png") { Some("image/png") }
+    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { Some("image/jpeg") }
+    else if lower.ends_with(".gif") { Some("image/gif") }
+    else if lower.ends_with(".avif") { Some("image/avif") }
+    else if lower.ends_with(".svg") { Some("image/svg+xml") }
+    else { None }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Fetches a private/internal GitHub repo image via the authenticated Contents API so `<img>` tags in PR bodies render without browser cookies.
+#[tauri::command]
+async fn github_image(url: String) -> Result<String, String> {
+    let (owner, repo, segments) = parse_github_file_url(&url).ok_or("unsupported image URL")?;
+    let cache_key = format!("{owner}/{repo}/{}", segments.join("/"));
+    {
+        let mut guard = IMAGE_CACHE.lock().await;
+        if let Some((data_url, last_used)) = guard.as_mut().and_then(|cache| cache.get_mut(&cache_key)) {
+            *last_used = std::time::Instant::now();
+            return Ok(data_url.clone());
+        }
+    }
+    let token = github_token().await?;
+    let max_ref_parts = (segments.len() - 1).min(3);
+    let mut last_error = "image not found".to_string();
+    // Try 1-segment ref first (e.g. `pr-media`), then 2- and 3-segment refs for branches containing slashes.
+    for ref_parts in 1..=max_ref_parts {
+        let git_ref = segments[..ref_parts].join("/");
+        let file_path = segments[ref_parts..].join("/");
+        let encoded_ref = encode_branch_path(&git_ref);
+        let api_url = format!("{}/repos/{owner}/{repo}/contents/{file_path}?ref={encoded_ref}", github_api_base());
+        let response = {
+            let _slot = GH_SLOTS.acquire().await.map_err(|error| error.to_string())?;
+            github_client()
+                .get(&api_url)
+                .bearer_auth(&token)
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("Accept", "application/vnd.github.raw")
+                .send()
+                .await
+        };
+        let response = match response {
+            Ok(res) => res,
+            Err(error) => {
+                reset_github_client();
+                return Err(error.without_url().to_string());
+            }
+        };
+        let status = response.status();
+        if status.as_u16() == 404 {
+            last_error = format!("HTTP 404 for {owner}/{repo}@{git_ref}:{file_path}");
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("GitHub image fetch failed ({status})"));
+        }
+        let header_ct = response.headers().get("content-type").and_then(|value| value.to_str().ok()).map(str::to_string);
+        let mime = image_mime_for_path(&file_path, header_ct.as_deref()).ok_or("not an image")?;
+        let bytes = response.bytes().await.map_err(|error| error.without_url().to_string())?;
+        if bytes.len() > IMAGE_MAX_BYTES {
+            return Err("image too large".to_string());
+        }
+        let data_url = format!("data:{mime};base64,{}", encode_base64(&bytes));
+        if bytes.len() <= IMAGE_CACHE_MAX_ENTRY_BYTES {
+            let mut guard = IMAGE_CACHE.lock().await;
+            let cache = guard.get_or_insert_with(std::collections::HashMap::new);
+            if cache.len() >= IMAGE_CACHE_LIMIT && !cache.contains_key(&cache_key) {
+                if let Some(oldest) = cache.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| k.clone()) {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(cache_key, (data_url.clone(), std::time::Instant::now()));
+        }
+        return Ok(data_url);
+    }
+    Err(last_error)
+}
+
 #[tauri::command]
 async fn diff(repo: String, number: u64) -> Result<String, String> {
     validate_repo(&repo)?;
@@ -1885,7 +2031,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![queue, pull, pull_details, pull_excerpts, stack_neighbors, viewer, comment, message_devin, threads, dequeue, set_thread_resolved, reply_to_thread, merge_queue, merge_states, merge_status_poll, failing_checks, conversation, body, diff, approve, merge, close, open_in_browser, review_context, readiness_available, readiness, extractions, group_files, reset_connections])
+        .invoke_handler(tauri::generate_handler![queue, pull, pull_details, pull_excerpts, stack_neighbors, viewer, comment, message_devin, threads, dequeue, set_thread_resolved, reply_to_thread, merge_queue, merge_states, merge_status_poll, failing_checks, conversation, body, diff, github_image, approve, merge, close, open_in_browser, review_context, readiness_available, readiness, extractions, group_files, reset_connections])
         .run(tauri::generate_context!())
         .expect("error while running PR Review");
 }
@@ -1893,7 +2039,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_graphql_error, etag_store, extract_body_excerpt, extract_devin_org_id, fold_check_nodes, graphql_errors_only, parse_devin_credentials, parse_last_page, parse_required_check_rules, partition_for_hydration, summarize_checks, CachedPullDetail, DevinCredentials, GithubError, LatestCheck};
+    use super::{classify_graphql_error, encode_base64, etag_store, extract_body_excerpt, extract_devin_org_id, fold_check_nodes, graphql_errors_only, image_mime_for_path, parse_devin_credentials, parse_github_file_url, parse_last_page, parse_required_check_rules, partition_for_hydration, summarize_checks, CachedPullDetail, DevinCredentials, GithubError, LatestCheck};
 
     /// Talks to the real GitHub API with gh's token: `cargo test -- --ignored live_github --nocapture`.
     #[tokio::test]
@@ -2022,6 +2168,34 @@ mod tests {
         assert!(super::reset_connections().await.is_ok());
         assert!(super::ETAG_CACHE.lock().await.as_ref().is_none_or(std::collections::HashMap::is_empty));
         let _client = super::github_client();
+    }
+
+    #[test]
+    fn parses_private_github_image_urls_and_encodes_base64() {
+        assert_eq!(
+            parse_github_file_url("https://github.com/OpenRouterIncubator/ori/blob/pr-media/6332/s23-413-partial.webp?raw=true"),
+            Some(("OpenRouterIncubator".into(), "ori".into(), vec!["pr-media".into(), "6332".into(), "s23-413-partial.webp".into()]))
+        );
+        assert_eq!(
+            parse_github_file_url("https://raw.githubusercontent.com/o/r/refs/heads/main/img/shot.png"),
+            Some(("o".into(), "r".into(), vec!["main".into(), "img".into(), "shot.png".into()]))
+        );
+        assert_eq!(parse_github_file_url("https://evil.example/o/r/blob/main/a.png"), None);
+        assert_eq!(parse_github_file_url("https://github.com/o/r/issues/1"), None);
+        assert_eq!(image_mime_for_path("6332/a.webp", Some("application/octet-stream")), Some("image/webp"));
+        assert_eq!(image_mime_for_path("6332/file.bin", Some("text/plain")), None);
+        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
+        assert_eq!(encode_base64(b"hi"), "aGk=");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_github_private_image_fetch() {
+        let url = "https://github.com/OpenRouterIncubator/ori/blob/pr-media/6332/s23-413-partial.webp?raw=true".to_string();
+        let data_url = super::github_image(url).await.expect("github_image");
+        println!("fetched data_url prefix={} len={}", &data_url[..32], data_url.len());
+        assert!(data_url.starts_with("data:image/webp;base64,"));
+        assert!(data_url.len() > 5_000);
     }
 
     #[test]
