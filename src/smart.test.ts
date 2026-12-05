@@ -78,4 +78,21 @@ describe('sortPulls smart with AI scores', () => {
     const large = pull({ id: 'large', additions: 4_000 });
     expect(sortPulls([large, small], 'smart', NOW, () => undefined).map((item) => item.id)).toEqual(['small', 'large']);
   });
+
+  test('high AI readiness boosts a Ready PR above unscored Ready PRs, and unqueued Ready PRs always outrank queued or rejected ones', () => {
+    const readyScoredHigh = pull({ id: 'ready-ai-high', additions: 100 });
+    const readyUnscored = pull({ id: 'ready-unscored', additions: 100 });
+    const readyScoredLow = pull({ id: 'ready-ai-low', additions: 100 });
+    const queuedHigh = pull({ id: 'queued', queueEntry: { position: 0, state: 'AWAITING_CHECKS' } });
+    const changesRequested = pull({ id: 'changes', reviewDecision: 'CHANGES_REQUESTED' });
+    const staleReady = pull({ id: 'stale', additions: 100, updatedAt: '2026-08-01T10:00:00Z' });
+    const scores: Record<string, number> = { 'ready-ai-high': 0.9, 'ready-ai-low': 0.25, queued: 0.95, changes: 0.95 };
+    const order = sortPulls(
+      [changesRequested, queuedHigh, staleReady, readyScoredLow, readyUnscored, readyScoredHigh],
+      'smart',
+      NOW,
+      (item) => scores[item.id],
+    ).map((item) => item.id);
+    expect(order).toEqual(['ready-ai-high', 'ready-unscored', 'stale', 'ready-ai-low', 'queued', 'changes']);
+  });
 });

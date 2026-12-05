@@ -1,5 +1,5 @@
 import type { PullRequest } from './github';
-import { isConflicted, isFailing } from './status';
+import { isChecksPending, isConflicted, isFailing } from './status';
 
 /** Jev's answers, each 0–1. `blocker` is the probability that an unresolved concern remains. */
 export interface ReadinessSignals {
@@ -47,7 +47,7 @@ function checkPoints(pull: PullRequest): number {
 
 function mergePoints(pull: PullRequest): number {
   if (isConflicted(pull)) return 0;
-  if (pull.mergeStateStatus === 'CLEAN' || pull.mergeStateStatus === 'HAS_HOOKS' || pull.mergeStateStatus === 'BLOCKED') return MERGEABLE_WEIGHT;
+  if (pull.mergeStateStatus === 'CLEAN' || pull.mergeStateStatus === 'HAS_HOOKS' || (pull.mergeStateStatus === 'BLOCKED' && isChecksPending(pull))) return MERGEABLE_WEIGHT;
   return MERGEABLE_WEIGHT / 2;
 }
 

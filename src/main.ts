@@ -1758,7 +1758,14 @@ function renderAiStatus(): void {
 
 async function scoreWithJev(pulls: PullRequest[]): Promise<void> {
   if (!isAiEnabled) return;
-  const queue = pulls.filter((pull) => !pull.isDraft && !aiResults.has(aiKey(pull)) && !aiPending.has(aiKey(pull)));
+  const now = Date.now();
+  // Score Ready and recently-updated unqueued PRs first so the top of the list gets Clef scores immediately.
+  const queue = sortPulls(
+    pulls.filter((pull) => !pull.isDraft && pull.queueEntry == null && !aiResults.has(aiKey(pull)) && !aiPending.has(aiKey(pull))),
+    'smart',
+    now,
+    aiScoreFor,
+  );
   queue.forEach((pull) => aiPending.add(aiKey(pull)));
   renderAiStatus();
   const worker = async (): Promise<void> => {

@@ -1,4 +1,5 @@
 import type { PullRequest } from './github';
+import { isConflicted, isFailing } from './status';
 
 export type SmartFilter = 'all' | 'ready' | 'small' | 'recent' | 'attention' | 'tested' | 'threads';
 export type SortOrder = 'smart' | 'updated' | 'size';
@@ -67,23 +68,42 @@ export function matchesSmartFilter(pull: PullRequest, filter: SmartFilter, now: 
   }
 }
 
+/**
+ * Shared base tier used by both rule-based and AI ranking so scoring a PR with Clef never flips tiers:
+ * Ready (+2000) > Actionable/waiting (+800) > Already queued (+200) > Failing (-700) > Changes requested (-900) > Conflicted (-1100) > Draft (-1300).
+ */
+function baseTierScore(pull: PullRequest, now: number): number {
+  const hours = Math.max(0, hoursSinceUpdate(pull, now));
+  const recencyPenalty = Math.log2(1 + hours) * 18;
+  const threadPenalty = (pull.openThreads ?? 0) > 0 ? 40 : 0;
+  if (isConflicted(pull)) return -1_100 - recencyPenalty;
+  if (pull.isDraft) return -1_300 - recencyPenalty;
+  if (pull.queueEntry != null) return 200 - recencyPenalty;
+  if (pull.reviewDecision === 'CHANGES_REQUESTED') return -900 - recencyPenalty;
+  if (isFailing(pull)) return -700 - recencyPenalty;
+  if (isReady(pull)) return 2_000 - recencyPenalty - threadPenalty;
+  return 800 - recencyPenalty - threadPenalty;
+}
+
 export function readinessScore(pull: PullRequest, now: number): number {
-  const readiness = (isReady(pull) ? 1_000 : 0) + (isApproved(pull) ? 400 : 0) + (isGreen(pull) ? 200 : 0) + (isMergeable(pull) ? 100 : 0);
-  const sizePenalty = Math.min(300, Math.log2(1 + diffSize(pull)) * 25);
-  const agePenalty = Math.min(200, hoursSinceUpdate(pull, now) * 1.5);
-  const blockedPenalty = pull.isDraft || pull.mergeable === 'CONFLICTING' || pull.reviewDecision === 'CHANGES_REQUESTED' ? 800 : 0;
-  return readiness - sizePenalty - agePenalty - blockedPenalty;
+  const quality = (isApproved(pull) ? 220 : 0) + (isGreen(pull) ? 140 : 0) + (isMergeable(pull) ? 90 : 0);
+  const sizePenalty = Math.min(180, Math.log2(1 + diffSize(pull)) * 18);
+  return baseTierScore(pull, now) + quality - sizePenalty;
 }
 
 export type AiScoreLookup = (pull: PullRequest) => number | undefined;
 
-const AI_SCORE_WEIGHT = 1_200;
+const AI_QUALITY_WEIGHT = 600;
 
+/**
+ * Unified smart ranking: preserves exact actionability tiers (Ready > Waiting > Queued > Blocked) and puts
+ * Clef scores on the same 0..600 quality scale as the rule fallback so a high Clef score boosts a PR cleanly
+ * instead of demoting it below unscored PRs.
+ */
 export function smartScore(pull: PullRequest, now: number, aiScore: AiScoreLookup): number {
   const ai = aiScore(pull);
-  const blockedPenalty = pull.isDraft || pull.mergeable === 'CONFLICTING' || (pull.failingRequired != null ? pull.failingRequired.length > 0 : pull.checkState === 'FAILURE' || pull.checkState === 'ERROR') ? 800 : 0;
   if (ai == null) return readinessScore(pull, now);
-  return ai * AI_SCORE_WEIGHT + (isGreen(pull) ? 150 : 0) + (isMergeable(pull) ? 100 : 0) - Math.min(100, hoursSinceUpdate(pull, now) * 0.5) - blockedPenalty;
+  return baseTierScore(pull, now) + ai * AI_QUALITY_WEIGHT;
 }
 
 export function sortPulls(pulls: readonly PullRequest[], order: SortOrder, now: number, aiScore: AiScoreLookup = () => undefined): PullRequest[] {
