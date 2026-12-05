@@ -137,6 +137,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   },
   review_context: () => { throw new Error('offline harness'); },
   readiness: () => { throw new Error('offline harness'); },
+  extractions: () => { throw new Error('offline harness'); },
   approve: () => 'ok',
   close: (args) => {
     const failing = (new URLSearchParams(location.search).get('failClose') ?? '').split(',').filter(Boolean).map(Number);

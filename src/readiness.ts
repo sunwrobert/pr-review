@@ -196,8 +196,15 @@ export async function assessReadiness(pull: PullRequest): Promise<ReadinessResul
   return toReadinessResult(response);
 }
 
+/** Cloudflare Clef flagship Decisions model for PR readiness rubrics (`score` + `noul`). */
+export const DECISIONS_MODEL = 'cloudflare/clef';
+/** Ultra-fast Cloudflare Clef Flash for lightweight boolean intent classification. */
+export const DECISIONS_FAST_MODEL = 'cloudflare/clef-flash';
+/** Cloudflare Clairic for typed field/list extraction (`text`, `number`, `duration`, `list`). */
+export const EXTRACTIONS_MODEL = 'cloudflare/clairic';
+
 export function buildReadinessRequest(pull: PullRequest, context: ReviewContext): string {
-  return JSON.stringify({ model: 'jev-latest', state: buildState(pull, context), questions: QUESTIONS });
+  return JSON.stringify({ model: DECISIONS_MODEL, state: buildState(pull, context), questions: QUESTIONS });
 }
 
 export function toReadinessResult(response: SystemOneResponse): ReadinessResult {

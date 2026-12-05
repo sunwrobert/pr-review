@@ -1,27 +1,29 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { PullRequest } from './github';
+import { EXTRACTIONS_MODEL } from './readiness';
 import { isReady } from './smart';
 import { prStatus } from './status';
 
-interface NoulAnswer {
-  type: 'noul';
-  noul: number;
-}
-
-interface SystemOneResponse {
-  answers?: Record<string, NoulAnswer>;
+interface ClairicListResponse {
+  answers?: {
+    matching_pr_numbers?: {
+      type: 'list';
+      value: (string | number)[] | null;
+      confidences?: number[];
+      p_null?: number;
+    };
+  };
   error?: { message?: string };
 }
 
-/** <= 32 so every Decisions provider (OpenAI, Respan, Tev1) accepts the batch without rejecting on question count. */
-export const SEMANTIC_BATCH_SIZE = 24;
-/** High precision floor so AI rescue only surfaces clearly relevant PRs when local search found nothing. */
-export const SEMANTIC_MATCH_THRESHOLD = 0.75;
+/** 60 PRs per single Clairic extraction pass (120 PRs in just 2 requests, 0 output tokens). */
+export const SEMANTIC_BATCH_SIZE = 60;
+export const SEMANTIC_MATCH_THRESHOLD = 0.7;
 const SEMANTIC_MAX_CANDIDATES = 120;
-const SEMANTIC_CONCURRENCY = 4;
-const MAX_TITLE_CHARS = 140;
-const MAX_EXCERPT_CHARS = 220;
-const MAX_FILES_LISTED = 6;
+const SEMANTIC_CONCURRENCY = 2;
+const MAX_TITLE_CHARS = 120;
+const MAX_EXCERPT_CHARS = 180;
+const MAX_FILES_LISTED = 5;
 const CACHE_LIMIT = 30;
 
 const cache = new Map<string, Map<string, number>>();
@@ -42,29 +44,12 @@ function describePull(pull: PullRequest): string {
   const title = clip(pull.title, MAX_TITLE_CHARS);
   const branch = pull.headRefName.replace(/^[^/]+\//, '').replace(/^\d+-/, '').replace(/[-_/]+/g, ' ');
   const status = isReady(pull) ? 'ready to merge' : prStatus(pull).label.toLowerCase();
-  const parts = [
-    `#${pull.number} ${title}`,
-    `repo: ${pull.repository.nameWithOwner}`,
-    `branch: ${branch}`,
-    `status: ${status}`,
-    `size: +${pull.additions}/-${pull.deletions} (${pull.changedFiles}f)`,
-    `updated: ${ageLabel(pull.updatedAt)}`,
-  ];
-  if (pull.author?.login != null) parts.push(`author: ${pull.author.login}`);
-  if ((pull.openThreads ?? 0) > 0) parts.push(`open threads: ${pull.openThreads}`);
-  if (pull.filePaths != null && pull.filePaths.length > 0) {
-    parts.push(`files: ${pull.filePaths.slice(0, MAX_FILES_LISTED).join(', ')}`);
-  }
-  if (pull.bodyExcerpt != null && pull.bodyExcerpt.trim() !== '') {
-    parts.push(`summary: ${clip(pull.bodyExcerpt, MAX_EXCERPT_CHARS)}`);
-  }
+  const parts = [`#${pull.number} ${title}`, `repo: ${pull.repository.nameWithOwner}`, `branch: ${branch}`, `status: ${status}`, `size: +${pull.additions}/-${pull.deletions}`, `updated: ${ageLabel(pull.updatedAt)}`];
+  if (pull.filePaths != null && pull.filePaths.length > 0) parts.push(`files: ${pull.filePaths.slice(0, MAX_FILES_LISTED).join(', ')}`);
+  if (pull.bodyExcerpt != null && pull.bodyExcerpt.trim() !== '') parts.push(`summary: ${clip(pull.bodyExcerpt, MAX_EXCERPT_CHARS)}`);
   return parts.join(' | ');
 }
 
-/**
- * Prioritizes candidates that share any word fragment with the query (and most recently updated first)
- * so the highest-likelihood matches stream back in the first 1-2 batches.
- */
 function orderCandidatesForQuery(query: string, pulls: readonly PullRequest[]): PullRequest[] {
   const tokens = query
     .toLowerCase()
@@ -83,26 +68,24 @@ function orderCandidatesForQuery(query: string, pulls: readonly PullRequest[]): 
 }
 
 /**
- * Builds a provider-portable `/api/v1/systemone` request: plain-string `state`, plain-string `instructions`,
- * plain-string `criteria`, and <= 24 questions so OpenAI, Respan and Tev1 all accept it cleanly.
+ * Builds a single Cloudflare Clairic `/api/alpha/extractions` request that extracts the list of matching PR numbers
+ * (with per-item confidences) across an entire 60-PR batch in one call with 0 output tokens.
  */
 export function buildSemanticBatchRequest(query: string, batch: readonly PullRequest[]): string {
-  const lines = batch.map((pull, index) => `p${index}: ${describePull(pull)}`).join('\n');
-  const state = `Search query: ${query}\n\nPull requests:\n${lines}`;
-  const questions = Object.fromEntries(
-    batch.map((_, index) => [
-      `p${index}`,
-      {
-        type: 'noul',
-        instructions: `Is pull request p${index} a strong match for what a developer searching for "${query}" wants to find? Consider topic, product area, synonyms, touched files, summary, AND any status/size/repo intent in the query (for example "ready", "failing", "small", "draft", or a repo name).`,
-        criteria: {
-          true: `Pull request p${index} clearly satisfies "${query}"`,
-          false: `Pull request p${index} is unrelated, only loosely related, or violates status/repo criteria in "${query}"`,
-        },
+  const lines = batch.map(describePull).join('\n');
+  const state = `Developer search query: ${query}\n\nPull requests:\n${lines}`;
+  return JSON.stringify({
+    model: EXTRACTIONS_MODEL,
+    state,
+    fields: {
+      matching_pr_numbers: {
+        type: 'list',
+        items: 'number',
+        instructions: `Extract ONLY the PR numbers (the integer after #) that clearly match the developer's search "${query}" by topic, product area, synonyms, touched files, summary, or status/size intent. Return null if none clearly match.`,
+        null_threshold: 0.5,
       },
-    ]),
-  );
-  return JSON.stringify({ model: 'jev-latest', state, questions });
+    },
+  });
 }
 
 export async function semanticMatches(
@@ -130,13 +113,18 @@ export async function semanticMatches(
     for (let batch = work.shift(); batch != null; batch = work.shift()) {
       if (signal.aborted) return;
       try {
+        const byNumber = new Map(batch.map((pull) => [pull.number, pull]));
         const request = buildSemanticBatchRequest(query, batch);
-        const response: SystemOneResponse = JSON.parse(await invoke<string>('readiness', { request }));
-        if (response.answers == null) throw new Error(response.error?.message ?? 'Jev returned no answers');
+        const response: ClairicListResponse = JSON.parse(await invoke<string>('extractions', { request }));
+        const answer = response.answers?.matching_pr_numbers;
+        if (answer == null) throw new Error(response.error?.message ?? 'Clairic returned no answers');
         if (signal.aborted) return;
-        batch.forEach((pull, index) => {
-          const answer = response.answers?.[`p${index}`];
-          if (answer?.type === 'noul') scores.set(pull.id, answer.noul);
+        const numbers = answer.value ?? [];
+        numbers.forEach((rawNum, index) => {
+          const pull = byNumber.get(Math.round(Number(rawNum)));
+          if (pull == null) return;
+          const confidence = answer.confidences?.[index] ?? 0.85;
+          scores.set(pull.id, Math.max(scores.get(pull.id) ?? 0, confidence));
         });
         successes += 1;
         onBatch?.(new Map(scores));

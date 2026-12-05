@@ -68,7 +68,8 @@ const RULES_CACHE_TTL_SECS: u64 = 300;
 const QUEUE_PAGE_SIZE: usize = 100;
 
 const MAX_DIFF_FALLBACK_FILES: usize = 3000;
-const SYSTEM_ONE_URL: &str = "https://openrouter.ai/api/v1/systemone";
+const DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions";
+const EXTRACTIONS_URL: &str = "https://openrouter.ai/api/alpha/extractions";
 const CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 const MAX_GROUPING_REQUEST_BYTES: usize = 400_000;
 const MAX_READINESS_STATE_BYTES: usize = 600_000;
@@ -1738,14 +1739,14 @@ async fn readiness_available() -> bool {
 #[tauri::command]
 async fn readiness(request: String) -> Result<String, String> {
     if request.len() > MAX_READINESS_STATE_BYTES {
-        return Err("readiness request too large".to_string());
+        return Err("decisions request too large".to_string());
     }
     let key = tauri::async_runtime::spawn_blocking(openrouter_key)
         .await
         .map_err(|error| error.to_string())?
         .ok_or("OPENROUTER_API_KEY not configured")?;
     let response = http_client()
-        .post(SYSTEM_ONE_URL)
+        .post(DECISIONS_URL)
         .bearer_auth(key)
         .header("Content-Type", "application/json")
         .header("X-Title", "PR Review")
@@ -1758,7 +1759,34 @@ async fn readiness(request: String) -> Result<String, String> {
     if status.is_success() {
         return Ok(text);
     }
-    Err(format!("Jev {status}: {}", text.chars().take(300).collect::<String>()))
+    Err(format!("Decisions {status}: {}", text.chars().take(300).collect::<String>()))
+}
+
+/// Calls OpenRouter's `/api/alpha/extractions` (Cloudflare Clairic) for typed field/list extraction with 0 output tokens.
+#[tauri::command]
+async fn extractions(request: String) -> Result<String, String> {
+    if request.len() > MAX_READINESS_STATE_BYTES {
+        return Err("extractions request too large".to_string());
+    }
+    let key = tauri::async_runtime::spawn_blocking(openrouter_key)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("OPENROUTER_API_KEY not configured")?;
+    let response = http_client()
+        .post(EXTRACTIONS_URL)
+        .bearer_auth(key)
+        .header("Content-Type", "application/json")
+        .header("X-Title", "PR Review")
+        .body(request)
+        .send()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    let status = response.status();
+    let text = response.text().await.map_err(|error| error.without_url().to_string())?;
+    if status.is_success() {
+        return Ok(text);
+    }
+    Err(format!("Extractions {status}: {}", text.chars().take(300).collect::<String>()))
 }
 
 /// Asks an OpenRouter chat model for a file grouping. The frontend builds the full request body (model, messages,
@@ -1857,7 +1885,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![queue, pull, pull_details, pull_excerpts, stack_neighbors, viewer, comment, message_devin, threads, dequeue, set_thread_resolved, reply_to_thread, merge_queue, merge_states, merge_status_poll, failing_checks, conversation, body, diff, approve, merge, close, open_in_browser, review_context, readiness_available, readiness, group_files, reset_connections])
+        .invoke_handler(tauri::generate_handler![queue, pull, pull_details, pull_excerpts, stack_neighbors, viewer, comment, message_devin, threads, dequeue, set_thread_resolved, reply_to_thread, merge_queue, merge_states, merge_status_poll, failing_checks, conversation, body, diff, approve, merge, close, open_in_browser, review_context, readiness_available, readiness, extractions, group_files, reset_connections])
         .run(tauri::generate_context!())
         .expect("error while running PR Review");
 }

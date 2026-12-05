@@ -28,31 +28,24 @@ function samplePull(number: number, title: string, extra: Partial<PullRequest> =
   };
 }
 
-describe('buildSemanticBatchRequest', () => {
-  test('emits plain-string state with status, size, files and summary plus plain-string instructions/criteria', () => {
-    expect(SEMANTIC_BATCH_SIZE).toBeLessThanOrEqual(32);
+describe('buildSemanticBatchRequest (Clairic)', () => {
+  test('emits a single Clairic list-of-number extraction field over up to 60 PRs', () => {
+    expect(SEMANTIC_BATCH_SIZE).toBe(60);
     const raw = buildSemanticBatchRequest('ready billing retries', [
-      samplePull(1, 'fix: webhook backoff', {
+      samplePull(6315, 'fix: webhook backoff', {
         bodyExcerpt: 'Retries Stripe 429s during checkout',
         filePaths: ['services/cfw-frontend-api/src/stripe.ts'],
       }),
-      samplePull(2, 'docs: update README', { isDraft: true }),
+      samplePull(6316, 'docs: update README', { isDraft: true }),
     ]);
-    const parsed = JSON.parse(raw) as { model: string; state: unknown; questions: Record<string, { type: string; instructions: unknown; criteria: { true: unknown; false: unknown } }> };
-    expect(parsed.model).toBe('jev-latest');
-    expect(typeof parsed.state).toBe('string');
-    const state = parsed.state as string;
-    expect(state).toContain('status: ready to merge');
-    expect(state).toContain('files: services/cfw-frontend-api/src/stripe.ts');
-    expect(state).toContain('Retries Stripe 429s during checkout');
-    expect(state).toContain('status: draft');
-    expect(Object.keys(parsed.questions)).toEqual(['p0', 'p1']);
-    for (const q of Object.values(parsed.questions)) {
-      expect(q.type).toBe('noul');
-      expect(typeof q.instructions).toBe('string');
-      expect(typeof q.criteria.true).toBe('string');
-      expect(typeof q.criteria.false).toBe('string');
-    }
+    const parsed = JSON.parse(raw) as { model: string; state: string; fields: { matching_pr_numbers: { type: string; items: string; instructions: string } } };
+    expect(parsed.model).toBe('cloudflare/clairic');
+    expect(parsed.state).toContain('#6315 fix: webhook backoff');
+    expect(parsed.state).toContain('status: ready to merge');
+    expect(parsed.state).toContain('files: services/cfw-frontend-api/src/stripe.ts');
+    expect(parsed.state).toContain('Retries Stripe 429s during checkout');
+    expect(parsed.fields.matching_pr_numbers.type).toBe('list');
+    expect(parsed.fields.matching_pr_numbers.items).toBe('number');
   });
 
   test('isSemanticMatch uses the calibrated threshold', () => {

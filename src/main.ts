@@ -325,7 +325,7 @@ function renderFilterCount(pulls: readonly PullRequest[], query: FilterQuery): v
       : semanticError != null && isAiEnabled
         ? `No local matches · AI fallback failed: ${semanticError}`
         : aiAdded > 0
-          ? `${count} conceptual match${count === 1 ? '' : 'es'} via Jev AI`
+          ? `${count} conceptual match${count === 1 ? '' : 'es'} via Clairic`
           : count === 0
             ? 'No matching PRs'
             : `${count} exact/local match${count === 1 ? '' : 'es'} (sorted by relevance)`;
@@ -750,7 +750,7 @@ function matchBadge(pull: PullRequest, query: FilterQuery): string {
       return '<span class="match-pill" title="Fuzzy match">~</span>';
     case 'ai': {
       const pct = Math.round((semanticScoreFor(pull, query) ?? 0) * 100);
-      return `<span class="ai-match-pill" title="Matched semantically by Jev AI (${pct}%)">AI</span>`;
+      return `<span class="ai-match-pill" title="Matched conceptually by Clairic (${pct}%)">AI</span>`;
     }
     case 'exact':
     case 'title':
@@ -1702,7 +1702,7 @@ function cachedMergeState(pull: PullRequest): MergeState | null {
 }
 
 const AI_CONCURRENCY = 4;
-const AI_CACHE_KEY = 'jevReadiness.v3';
+const AI_CACHE_KEY = 'clefReadiness.v1';
 const aiResults = new Map<string, ReadinessResult>(Object.entries(JSON.parse(localStorage.getItem(AI_CACHE_KEY) ?? '{}') as Record<string, ReadinessResult>));
 const aiPending = new Set<string>();
 let isAiEnabled = false;
@@ -1740,8 +1740,8 @@ function renderAiStatus(): void {
   searchBox?.classList.toggle('ai-on', isAiEnabled);
   dom.filter.placeholder = isAiEnabled ? 'Filter (AI)' : 'Filter';
   dom.filter.dataset.tip = isAiEnabled
-    ? 'Filter pull requests · multi-word, -exclude, is:ready/draft/failing, repo:, author: + Jev AI  /'
-    : 'Filter pull requests · multi-word, -exclude, is:ready/draft/failing, repo:, author:  /';
+    ? 'Filter pull requests · multi-word, OR, -exclude, file:, lines:, age:, is:ready/draft/failing + Clairic & Clef  /'
+    : 'Filter pull requests · multi-word, OR, -exclude, file:, lines:, age:, is:ready/draft/failing  /';
   const badge = document.getElementById('ai-status');
   if (badge == null) return;
   if (!isAiEnabled) {
@@ -1769,7 +1769,7 @@ async function scoreWithJev(pulls: PullRequest[]): Promise<void> {
         invalidateList();
         smartCountsSource = null;
       } catch (error) {
-        console.warn('jev readiness failed', pull.number, errorMessage(error));
+        console.warn('clef readiness failed', pull.number, errorMessage(error));
       } finally {
         aiPending.delete(key);
         scheduleAiRender();
