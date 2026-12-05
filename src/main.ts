@@ -2851,11 +2851,25 @@ async function dequeueSelected(): Promise<void> {
 }
 
 async function runMerge(pull: PullRequest, isQueued: boolean): Promise<string | null> {
+  const isStacked = stackMergeCount(pull) > 1;
   markPending(pull, isQueued ? 'Queueing…' : 'Merging…');
   try {
-    await mergePull(pull, MERGE_METHOD, isQueued);
-    if (isQueued) markQueued(pull);
-    else markLeaving(pull, 'Merged');
+    const status = await mergePull(pull, MERGE_METHOD, isQueued, isStacked);
+    if (isQueued) {
+      markQueued(pull);
+    } else if (status === 'pending') {
+      // Async stacked merge is still running on GitHub; keep it visible until refresh confirms whether it merged or conflicted.
+      rollbackPending(pull);
+      toast(`#${pull.number} merge is still running on GitHub…`);
+    } else {
+      markLeaving(pull, 'Merged');
+      // A direct merge updates the repo's base branch, so sibling PRs' cached mergeability is now stale.
+      for (const sibling of state.pulls) {
+        if (sibling.id !== pull.id && sibling.repository.nameWithOwner === pull.repository.nameWithOwner) {
+          mergeStateCache.delete(sibling.id);
+        }
+      }
+    }
     return null;
   } catch (error) {
     rollbackPending(pull);
@@ -2927,17 +2941,42 @@ async function bulkMerge(): Promise<void> {
   pulls.forEach((pull, index) => markPending(pull, queueFlags[index] ? 'Queueing…' : 'Merging…'));
   toast(`${isAllQueued ? 'Queueing' : 'Merging'} ${pulls.length} pull request${pulls.length === 1 ? '' : 's'}…`);
   const failures: string[] = [];
-  const work = pulls.map((pull, index) => ({ pull, isQueued: queueFlags[index] ?? false }));
-  const worker = async (): Promise<void> => {
-    for (let next = work.shift(); next != null; next = work.shift()) {
+  const queuedWork: { pull: PullRequest; isQueued: boolean }[] = [];
+  const directLanes = new Map<string, PullRequest[]>();
+  pulls.forEach((pull, index) => {
+    const isQueued = queueFlags[index] ?? false;
+    if (isQueued) {
+      queuedWork.push({ pull, isQueued: true });
+    } else {
+      // Serialize direct merges per repo+base branch so PRs don't race against `main` with `Base branch was modified` / duplicate merge-async 409s.
+      const laneKey = `${pull.repository.nameWithOwner}#${queueBase(pull)}`;
+      const lane = directLanes.get(laneKey) ?? [];
+      lane.push(pull);
+      directLanes.set(laneKey, lane);
+    }
+  });
+  const queuedWorker = async (): Promise<void> => {
+    for (let next = queuedWork.shift(); next != null; next = queuedWork.shift()) {
       const failure = await runMerge(next.pull, next.isQueued);
       if (failure != null) failures.push(failure);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(MERGE_CONCURRENCY, pulls.length) }, worker));
+  const directLaneWork = [...directLanes.values()];
+  const directWorker = async (): Promise<void> => {
+    for (let lane = directLaneWork.shift(); lane != null; lane = directLaneWork.shift()) {
+      for (const pull of lane) {
+        const failure = await runMerge(pull, false);
+        if (failure != null) failures.push(failure);
+      }
+    }
+  };
+  await Promise.all([
+    ...Array.from({ length: Math.min(MERGE_CONCURRENCY, queuedWork.length) }, queuedWorker),
+    ...Array.from({ length: Math.min(MERGE_CONCURRENCY, directLanes.size) }, directWorker),
+  ]);
   const done = pulls.length - failures.length;
   toast(failures.length === 0 ? `${verb} ${done} pull request${done === 1 ? '' : 's'}` : `${verb} ${done}, failed ${failures.length} — ${failures.join(' · ')}`, failures.length > 0);
-  void refresh(state.kind);
+  void refresh(state.kind, true);
 }
 
 function isOwnPull(pull: PullRequest): boolean {

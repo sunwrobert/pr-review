@@ -387,15 +387,25 @@ async fn github_once(method: Method, path: &str, body: Option<&serde_json::Value
         }
         return Ok(GithubResponse { body: text, link });
     }
-    let detail = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|value| value["message"].as_str().map(str::to_string))
-        .unwrap_or_else(|| text.chars().take(200).collect());
+    let detail = github_error_detail(&text);
     match status.as_u16() {
         401 => Err(GithubError::Unauthorized),
         502..=504 => Err(GithubError::Retryable(format!("HTTP {status}: {detail}"))),
         _ => Err(GithubError::Fatal(format!("HTTP {status}: {detail}"))),
     }
+}
+
+/// Extracts GitHub's human-readable error message from either standard REST (`{ message }`) or `merge-async` (`{ details: { message } }`).
+fn github_error_detail(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| {
+            value["message"]
+                .as_str()
+                .or_else(|| value["details"]["message"].as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| text.chars().take(200).collect())
 }
 
 /// GraphQL reports failures in a 200 body. A response with no data at all is an error; partial data is returned as is.
@@ -1829,23 +1839,63 @@ async fn merge_queue(repo: String, base: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn merge(repo: String, number: u64, method: MergeMethod, queued: bool) -> Result<String, String> {
+async fn merge(repo: String, number: u64, method: MergeMethod, queued: bool, stacked: Option<bool>) -> Result<String, String> {
     validate_repo(&repo)?;
-    // The async endpoint is the only one GitHub accepts for stacked pulls; it lands every open pull below this one into the stack's base.
-    let path = format!("repos/{repo}/pulls/{number}/merge-async");
-    let method = match method {
+    let method_name = match method {
         MergeMethod::Squash => "squash",
         MergeMethod::Merge => "merge",
         MergeMethod::Rebase => "rebase",
     };
-    let payload = if queued { serde_json::json!({ "merge_action": "merge_queue" }) } else { serde_json::json!({ "merge_action": "default", "merge_method": method }) };
+    let is_stacked = stacked.unwrap_or(false);
+    // Direct non-stacked merges use synchronous `PUT /pulls/{n}/merge` so conflicts and branch-protection rejections fail immediately instead of returning a misleading `202 pending`.
+    if !queued && !is_stacked {
+        let path = format!("repos/{repo}/pulls/{number}/merge");
+        let payload = serde_json::json!({ "merge_method": method_name });
+        for attempt in 0..2 {
+            match github(Method::Put, &path, Some(payload.clone()), None).await {
+                Ok(output) => {
+                    let parsed: serde_json::Value = serde_json::from_str(&output).map_err(|error| error.to_string())?;
+                    if parsed["merged"].as_bool() == Some(true) {
+                        return Ok("merged".to_string());
+                    }
+                    return Err(parsed["message"].as_str().unwrap_or("Merge was not completed").to_string());
+                }
+                Err(error) if attempt == 0 && error.to_ascii_lowercase().contains("base branch was modified") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        return Err("Merge failed after base branch update".to_string());
+    }
+    // `merge-async` is required for merge queues and for stacked pulls (landing every open pull below this one into the stack's base).
+    let path = format!("repos/{repo}/pulls/{number}/merge-async");
+    let payload = if queued { serde_json::json!({ "merge_action": "merge_queue" }) } else { serde_json::json!({ "merge_action": "default", "merge_method": method_name }) };
     let output = github(Method::Put, &path, Some(payload), None).await?;
     let parsed: serde_json::Value = serde_json::from_str(&output).map_err(|error| error.to_string())?;
-    match parsed["status"].as_str() {
-        Some("failed") => Err(parsed["details"]["message"].as_str().unwrap_or("Merge failed").to_string()),
-        Some(status) => Ok(status.to_string()),
-        None => Err("Unexpected merge response".to_string()),
+    let status = match parsed["status"].as_str() {
+        Some("failed") => return Err(parsed["details"]["message"].as_str().unwrap_or("Merge failed").to_string()),
+        Some(status) => status.to_string(),
+        None => return Err("Unexpected merge response".to_string()),
+    };
+    // For direct stacked merges that accept asynchronously, poll the PR briefly so conflicts surface immediately instead of falsely reporting "Merged".
+    if !queued && status == "pending" {
+        let pr_path = format!("repos/{repo}/pulls/{number}");
+        for delay_ms in [500_u64, 900, 1200, 1500, 1800, 2000] {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            if let Ok(pr_json) = github(Method::Get, &pr_path, None, None).await {
+                if let Ok(pr) = serde_json::from_str::<serde_json::Value>(&pr_json) {
+                    if pr["merged"].as_bool() == Some(true) {
+                        return Ok("merged".to_string());
+                    }
+                    if pr["mergeable"].as_bool() == Some(false) || pr["mergeable_state"].as_str() == Some("dirty") {
+                        return Err("Pull request has merge conflicts with its base branch".to_string());
+                    }
+                }
+            }
+        }
     }
+    Ok(status)
 }
 
 fn resolve_openrouter_key() -> Option<String> {
@@ -2039,7 +2089,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_graphql_error, encode_base64, etag_store, extract_body_excerpt, extract_devin_org_id, fold_check_nodes, graphql_errors_only, image_mime_for_path, parse_devin_credentials, parse_github_file_url, parse_last_page, parse_required_check_rules, partition_for_hydration, summarize_checks, CachedPullDetail, DevinCredentials, GithubError, LatestCheck};
+    use super::{classify_graphql_error, encode_base64, etag_store, extract_body_excerpt, extract_devin_org_id, fold_check_nodes, github_error_detail, graphql_errors_only, image_mime_for_path, parse_devin_credentials, parse_github_file_url, parse_last_page, parse_required_check_rules, partition_for_hydration, summarize_checks, CachedPullDetail, DevinCredentials, GithubError, LatestCheck};
 
     /// Talks to the real GitHub API with gh's token: `cargo test -- --ignored live_github --nocapture`.
     #[tokio::test]
@@ -2186,6 +2236,11 @@ mod tests {
         assert_eq!(image_mime_for_path("6332/file.bin", Some("text/plain")), None);
         assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
         assert_eq!(encode_base64(b"hi"), "aGk=");
+        assert_eq!(
+            github_error_detail(r#"{"status":"pending","details":{"message":"A merge request already exists for this pull request.","uuid":"abc"}}"#),
+            "A merge request already exists for this pull request."
+        );
+        assert_eq!(github_error_detail(r#"{"message":"Pull Request is not mergeable"}"#), "Pull Request is not mergeable");
     }
 
     #[tokio::test]
