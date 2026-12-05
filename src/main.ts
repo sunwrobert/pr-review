@@ -878,6 +878,8 @@ function syncDetailVisibility(pulls: PullRequest[]): void {
     return;
   }
   clearBootSkeletons();
+  showDiffLoading(false);
+  renderDiffNotice(null);
   dom.pr.hidden = true;
   dom.empty.hidden = false;
   dom.empty.textContent = state.pulls.length === 0 ? 'No pull requests here.' : pulls.length === 0 ? 'No matches.' : 'Select a pull request';
@@ -1282,11 +1284,17 @@ function diffSkeleton(): string {
   return `<div class="skeleton diff-skeleton" aria-busy="true">${cards.join('')}</div>`;
 }
 
+let diffLoadingRemoveTimer = 0;
+
 function showDiffLoading(isLoading: boolean): void {
+  window.clearTimeout(diffLoadingRemoveTimer);
   let overlay = document.getElementById('diff-loading');
   if (!isLoading) {
-    overlay?.classList.add('done');
-    window.setTimeout(() => overlay?.remove(), 180);
+    if (overlay == null) return;
+    overlay.classList.add('done');
+    diffLoadingRemoveTimer = window.setTimeout(() => {
+      document.getElementById('diff-loading')?.remove();
+    }, 180);
     return;
   }
   if (overlay == null) {
@@ -1296,6 +1304,24 @@ function showDiffLoading(isLoading: boolean): void {
   }
   overlay.classList.remove('done');
   overlay.innerHTML = diffSkeleton();
+}
+
+/** Shows a visible notice in place of `#diff-root` when a diff fails to load or every file is hidden (never a blank white pane). */
+function renderDiffNotice(notice: { message: string; isError?: boolean; actionLabel?: string; onAction?: () => void } | null): void {
+  const existing = document.getElementById('diff-notice');
+  if (notice == null) {
+    existing?.remove();
+    dom.diffRoot.hidden = false;
+    return;
+  }
+  dom.diffRoot.hidden = true;
+  const box = existing ?? document.createElement('div');
+  box.id = 'diff-notice';
+  box.className = `diff-notice${notice.isError ? ' is-error' : ''}`;
+  box.innerHTML = `<p>${escapeHtml(notice.message)}</p>${notice.actionLabel != null ? `<button type="button" class="ghost">${escapeHtml(notice.actionLabel)}</button>` : ''}`;
+  if (existing == null) dom.diffRoot.parentElement?.insertBefore(box, dom.diffRoot);
+  const action = box.querySelector('button');
+  if (action != null && notice.onAction != null) action.addEventListener('click', notice.onAction, { once: true });
 }
 
 function descriptionHtml(bodyHtml: string): string {
@@ -1468,7 +1494,25 @@ function showFiles(files: ParsedFile[]): void {
   const isChange = files.length !== currentFiles.length || files.some((file, index) => file.id !== currentFiles[index]?.id);
   currentFiles = files;
   state.activeFileIndex = -1;
-  if (!isChange) return;
+  if (files.length === 0) {
+    diffView.show([]);
+    renderFiles([]);
+    if (allFiles.length > 0) {
+      renderDiffNotice({
+        message: `All ${allFiles.length} file${allFiles.length === 1 ? '' : 's'} in this PR are hidden by Hide tests.`,
+        actionLabel: 'Show test files  ⇧H',
+        onAction: () => groupedReview.toggleHideTests(),
+      });
+    } else {
+      renderDiffNotice({ message: 'No file changes in this pull request.' });
+    }
+    return;
+  }
+  renderDiffNotice(null);
+  if (!isChange) {
+    diffView.ensureVisible();
+    return;
+  }
   diffView.resetScroll();
   diffView.show(files);
   renderFiles(files);
@@ -1520,7 +1564,8 @@ const RAPID_SELECT_MS = 90;
 
 const navHistory = new NavHistory();
 
-function select(pull: PullRequest, source: NavSource = 'jump'): Promise<void> {
+function select(pull: PullRequest, source: NavSource = 'jump', isImmediate = false): Promise<void> {
+  cancelAnimationFrame(pendingAutoSelect);
   const previousId = state.selectedId;
   if (previousId !== pull.id && source !== 'none') {
     navHistory.saveScroll(dom.descPane.scrollTop, diffView.scrollPosition());
@@ -1537,7 +1582,7 @@ function select(pull: PullRequest, source: NavSource = 'jump'): Promise<void> {
     if (element.classList.contains('selected') !== isSelected) element.classList.toggle('selected', isSelected);
   });
   const now = performance.now();
-  const isRapid = now - lastSelectAt < RAPID_SELECT_MS;
+  const isRapid = !isImmediate && now - lastSelectAt < RAPID_SELECT_MS;
   lastSelectAt = now;
   cancelAnimationFrame(detailFrame);
   window.clearTimeout(detailFrame);
@@ -1564,6 +1609,8 @@ async function renderSelection(pull: PullRequest): Promise<void> {
   const token = ++renderToken;
   if (!element('find-bar').hidden) closeFind();
   resetScrollForNewPull(pull);
+  document.getElementById('diff-loading')?.remove();
+  renderDiffNotice(null);
   dom.empty.hidden = true;
   dom.pr.hidden = false;
   currentFiles = [];
@@ -1589,7 +1636,19 @@ async function renderSelection(pull: PullRequest): Promise<void> {
     showFiles(groupedReview.load(files));
   } catch (error) {
     if (token !== renderToken) return;
-    dom.files.innerHTML = `<div class="error pad">${escapeHtml(errorMessage(error))}</div>`;
+    const message = errorMessage(error).split('\n')[0] ?? 'request failed';
+    dom.files.innerHTML = `<div class="error pad">${escapeHtml(message)}</div>`;
+    renderDiffNotice({
+      message: `Could not load diff: ${message}`,
+      isError: true,
+      actionLabel: 'Retry',
+      onAction: () => {
+        diffCache.delete(diffCacheKey(pull));
+        void resetConnections().finally(() => {
+          if (selectedPull()?.id === pull.id) void renderSelection(pull);
+        });
+      },
+    });
   } finally {
     window.clearTimeout(skeletonTimer);
     if (token === renderToken) showDiffLoading(false);
@@ -2190,15 +2249,15 @@ function applyQueue(pulls: PullRequest[]): void {
   renderList();
   const stillThere = previous == null ? undefined : pulls.find((pull) => pull.id === previous.id);
   if (stillThere != null) {
-    if (stillThere.updatedAt !== previous?.updatedAt) refreshSelectedInPlace(stillThere);
+    if (stillThere.updatedAt !== previous?.updatedAt) refreshSelectedInPlace(stillThere, previous?.headRefOid);
     return;
   }
   const first = visiblePulls()[0];
-  if (first != null) void select(first, 'replace');
+  if (first != null) void select(first, 'replace', true);
 }
 
 /** Updates the open PR after a background refresh without rebuilding the description, so images and scroll stay put. */
-function refreshSelectedInPlace(pull: PullRequest): void {
+function refreshSelectedInPlace(pull: PullRequest, previousHeadOid?: string): void {
   renderDetailMeta(pull);
   syncQueueState(pull);
   const token = renderToken;
@@ -2219,6 +2278,15 @@ function refreshSelectedInPlace(pull: PullRequest): void {
     const threadsSection = dom.descPane.querySelector<HTMLElement>('[data-threads]');
     if (threadsSection != null) renderThreads(threadsSection, details.threads);
   }, () => undefined);
+  // If new commits landed while away, refresh the diff too so it stays in sync with the updated PR.
+  if (previousHeadOid != null && pull.headRefOid != null && pull.headRefOid !== previousHeadOid) {
+    void loadDiff(pull).then((files) => {
+      if (token !== renderToken || state.selectedId !== pull.id) return;
+      allFiles = files;
+      groupingSubject = pull;
+      showFiles(groupedReview.load(files));
+    }, () => undefined);
+  }
 }
 
 /** Replaces children only where the markup differs, keeping existing <img>/<video> nodes (and their decoded pixels) alive. */
@@ -2437,7 +2505,7 @@ function switchKind(kind: QueueKind, restoreId: string | null = null): void {
   renderList();
   const restored = restoreId == null ? undefined : visiblePulls().find((pull) => pull.id === restoreId);
   const first = restored ?? visiblePulls()[0];
-  if (first != null) void select(first, restoreId == null ? 'jump' : 'none');
+  if (first != null) void select(first, restoreId == null ? 'jump' : 'none', true);
   void scoreWithJev(state.pulls);
   renderRefreshStatus();
   stableOrder.reset();
@@ -4077,7 +4145,23 @@ dom.closeDialog.addEventListener('keydown', (event) => {
 syncPaneButtons();
 dom.approve.addEventListener('click', () => void approveSelected());
 dom.merge.addEventListener('click', () => void (state.checkedIds.size > 0 ? bulkMerge() : mergeSelected()));
+/** Guarantees the right-hand detail/diff pane never stays blank after returning to a tab or waking from macOS sleep. */
+function ensureDetailHealthy(): void {
+  const pull = selectedPull();
+  if (pull == null) {
+    const first = visiblePulls()[0];
+    if (first != null) void select(first, 'replace', true);
+    return;
+  }
+  if (dom.pr.hidden || (reviewMode === 'side' && dom.descPane.children.length === 0)) {
+    void renderSelection(pull);
+    return;
+  }
+  diffView.ensureVisible();
+}
+
 window.addEventListener('focus', () => {
+  ensureDetailHealthy();
   if (lastRefreshError.has(state.kind)) void reconnectAndRefresh();
   else void refresh(state.kind);
 });
@@ -4085,6 +4169,7 @@ window.addEventListener('online', () => void reconnectAndRefresh('Back online'))
 window.addEventListener('offline', () => renderRefreshStatus());
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
+  ensureDetailHealthy();
   if (lastRefreshError.has(state.kind)) void reconnectAndRefresh();
   else void refresh(state.kind);
 });

@@ -75,6 +75,7 @@ export class DiffView {
   private diffStyle: DiffStyle;
   private collapsed = new Set<string>();
   private ids: string[] = [];
+  private lastFiles: readonly ParsedFile[] = [];
 
   constructor(root: HTMLElement, diffStyle: DiffStyle, callbacks: DiffViewCallbacks) {
     this.root = root;
@@ -91,9 +92,22 @@ export class DiffView {
   }
 
   show(files: readonly ParsedFile[]): void {
+    this.lastFiles = files;
     this.ids = files.map((file) => file.id);
     this.collapsed = new Set(files.filter(shouldStartCollapsed).map((file) => file.id));
     this.view.setItems(files.map((file): CodeViewDiffItem => ({ id: file.id, type: 'diff', fileDiff: file.diff, collapsed: this.collapsed.has(file.id) })));
+  }
+
+  /** Recovers from WKWebView backing-store purge or CodeView measuring 0px while hidden after tab/window switches. */
+  ensureVisible(): void {
+    if (this.lastFiles.length === 0 || this.root.clientHeight === 0) return;
+    if (this.root.querySelector('diffs-container') == null) {
+      const scroll = this.root.scrollTop;
+      this.view.setItems(this.lastFiles.map((file): CodeViewDiffItem => ({ id: file.id, type: 'diff', fileDiff: file.diff, collapsed: this.collapsed.has(file.id) })));
+      this.root.scrollTop = scroll;
+      return;
+    }
+    this.root.dispatchEvent(new Event('scroll'));
   }
 
   /** Scrolls to the top before new items mount, while the pane is still laid out, so the write never forces a fresh layout. */

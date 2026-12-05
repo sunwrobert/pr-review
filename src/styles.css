@@ -121,6 +121,10 @@ button:disabled { opacity: .4; pointer-events: none; }
 
 #pr-body-split { display: flex; flex: 1; min-height: 0; }
 #pr-body-split #diff-root { flex: 1; }
+#pr-body-split #diff-root[hidden] { display: none; }
+.diff-notice { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 32px; text-align: center; color: var(--text-3); font-size: 13px; }
+.diff-notice p { margin: 0; max-width: 420px; }
+.diff-notice.is-error p { color: var(--bad); }
 #inspector { width: var(--inspector-w); flex: none; min-width: 0; }
 #diff-root { min-width: 0; min-height: 0; overflow: auto; padding: 0 20px; outline: none; }
 #diff-root::-webkit-scrollbar, #diff-root *::-webkit-scrollbar { width: 16px; height: 16px; }
