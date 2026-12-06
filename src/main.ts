@@ -1612,6 +1612,7 @@ async function renderSelection(pull: PullRequest): Promise<void> {
   const token = ++renderToken;
   if (!element('find-bar').hidden) closeFind();
   resetScrollForNewPull(pull);
+  clearBootSkeletons();
   document.getElementById('diff-loading')?.remove();
   renderDiffNotice(null);
   dom.empty.hidden = true;
@@ -4196,7 +4197,10 @@ function ensureDetailHealthy(): void {
     if (first != null) void select(first, 'replace', true);
     return;
   }
-  if (dom.pr.hidden || (reviewMode === 'side' && dom.descPane.children.length === 0)) {
+  if (dom.pr.hidden || !dom.empty.hidden || dom.empty.classList.contains('is-loading') || (reviewMode === 'side' && dom.descPane.children.length === 0)) {
+    clearBootSkeletons();
+    dom.empty.hidden = true;
+    dom.pr.hidden = false;
     void renderSelection(pull);
     return;
   }

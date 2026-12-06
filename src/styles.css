@@ -886,6 +886,7 @@ kbd[data-glyph='right'] { --kbd-glyph: url("data:image/svg+xml,%3Csvg%20xmlns%3D
 .boot-desc .skeleton .sk-line:first-child { height: 22px; width: 70% !important; margin-bottom: 8px; }
 #app.hide-list .boot-head { padding-left: calc(var(--traffic-lights-w) + 8px); margin-top: 0; height: var(--titlebar-h); }
 @media (prefers-reduced-motion: reduce) { .sk-row, .boot-skeleton { animation: none; opacity: 1; } .list-skeleton::after { animation: none; } }
+#empty[hidden], #empty.is-loading[hidden], [hidden] { display: none !important; }
 #empty.is-loading { margin: 0; align-self: stretch; flex: 1; width: 100%; height: 100%; min-width: 0; display: flex; }
 #empty.is-loading .boot-skeleton { flex: 1; width: 100%; }
 .boot-split { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
