@@ -18,10 +18,12 @@ interface Elements {
   summary: HTMLElement;
   groupedToggle: HTMLButtonElement;
   testsToggle: HTMLButtonElement;
+  summaryToggle: HTMLButtonElement;
 }
 
 const GROUPED_KEY = 'groupedReview';
 const HIDE_TESTS_KEY = 'hideTests';
+const SHOW_SUMMARY_KEY = 'showGroupSummary';
 /** Bump when the prompt, model or response shape changes so old groupings are not reused. */
 const STORE_KEY = 'aiFileGroupings.v1';
 const STORE_LIMIT = 80;
@@ -104,6 +106,7 @@ export class GroupedReview {
   private readonly hooks: GroupedReviewHooks;
   private isGrouped = localStorage.getItem(GROUPED_KEY) === '1';
   private isHidingTests = localStorage.getItem(HIDE_TESTS_KEY) !== '0';
+  private isShowingSummary = localStorage.getItem(SHOW_SUMMARY_KEY) !== '0';
   private files: ParsedFile[] = [];
   private fingerprint = '';
   private aiState: 'idle' | 'loading' | 'failed' = 'idle';
@@ -118,6 +121,7 @@ export class GroupedReview {
     this.hooks = hooks;
     elements.groupedToggle.addEventListener('click', () => this.toggleGrouped());
     elements.testsToggle.addEventListener('click', () => this.toggleHideTests());
+    elements.summaryToggle.addEventListener('click', () => this.toggleSummary());
     elements.groups.addEventListener('click', (event) => {
       const index = Number((event.target as HTMLElement).closest<HTMLElement>('[data-group-index]')?.dataset.groupIndex);
       if (Number.isInteger(index)) this.selectGroup(index);
@@ -167,6 +171,14 @@ export class GroupedReview {
     this.apply();
     const hidden = this.files.filter((file) => isTestPath(file.diff.name)).length;
     this.hooks.onToast(this.isHidingTests ? `Hiding test files${hidden > 0 ? ` (${hidden} in this PR)` : ''}` : 'Showing test files');
+  }
+
+  toggleSummary(): void {
+    this.isShowingSummary = !this.isShowingSummary;
+    localStorage.setItem(SHOW_SUMMARY_KEY, this.isShowingSummary ? '1' : '0');
+    this.syncToggles();
+    this.render();
+    this.hooks.onToast(this.isShowingSummary ? 'Showing group summary' : 'Group summary hidden');
   }
 
   /** Moves to the next or previous group; returns false when grouping is off so the caller can fall through. */
@@ -267,6 +279,9 @@ export class GroupedReview {
     this.elements.groupedToggle.setAttribute('aria-pressed', String(this.isGrouped));
     this.elements.testsToggle.classList.toggle('active', this.isHidingTests);
     this.elements.testsToggle.setAttribute('aria-pressed', String(this.isHidingTests));
+    this.elements.summaryToggle.hidden = !this.isGrouped;
+    this.elements.summaryToggle.classList.toggle('active', this.isShowingSummary);
+    this.elements.summaryToggle.setAttribute('aria-pressed', String(this.isShowingSummary));
   }
 
   private render(): void {
@@ -280,7 +295,7 @@ export class GroupedReview {
     else this.renderMeta([tests, this.isGrouped ? source : ''].filter((part) => part !== '').join(' · '));
     const groups = this.visibleGroups();
     this.elements.groups.hidden = !this.isGrouped || groups.length === 0;
-    this.elements.summary.hidden = !this.isGrouped || groups.length === 0;
+    this.elements.summary.hidden = !this.isGrouped || !this.isShowingSummary || groups.length === 0;
     if (!this.isGrouped) return;
     this.elements.groups.innerHTML = groups
       .map((group, index) => {

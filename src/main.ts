@@ -3230,6 +3230,7 @@ const groupedReview = new GroupedReview(
     summary: element('review-group-summary'),
     groupedToggle: element<HTMLButtonElement>('toggle-grouped-review'),
     testsToggle: element<HTMLButtonElement>('toggle-hide-tests'),
+    summaryToggle: element<HTMLButtonElement>('toggle-group-summary'),
   },
   { show: (files) => showFiles([...files]), groupWithAi: groupingFor, isAiAvailable: () => isAiEnabled, escape: escapeHtml, onToast: (message, isError) => toast(message, isError) },
 );
@@ -3943,6 +3944,7 @@ const COMMANDS: Command[] = [
   ...DIFF_SCROLL_COMMANDS,
   { id: 'grouped-review', section: 'Diff', title: 'Grouped review (one group of related files at a time)', aliases: 'group files review guide scope feature pulls.review linear', keys: ['v'], run: () => groupedReview.toggleGrouped(), isEnabled: () => allFiles.length > 0 },
   { id: 'hide-tests', section: 'Diff', title: 'Hide / show test files', aliases: 'tests spec fixtures snapshots stories exclude', keys: ['⇧h'], run: () => groupedReview.toggleHideTests(), isEnabled: () => allFiles.length > 0 },
+  { id: 'group-summary', section: 'Diff', title: 'Show / hide group summary', aliases: 'summary collapse description header bar hide', keys: ['⇧y'], run: () => groupedReview.toggleSummary(), isEnabled: () => groupedReview.isActive },
   { id: 'next-group', section: 'Diff', title: 'Next file group', keys: ['⌥]', ']g'], run: () => void groupedReview.moveGroup(1), isEnabled: () => groupedReview.isActive },
   { id: 'prev-group', section: 'Diff', title: 'Previous file group', keys: ['⌥[', '[g'], run: () => void groupedReview.moveGroup(-1), isEnabled: () => groupedReview.isActive },
   { id: 'toggle-file', section: 'Diff', title: 'Collapse / expand file', aliases: 'fold unfold hide', keys: ['x'], run: toggleCurrentFile, isEnabled: hasFiles },
