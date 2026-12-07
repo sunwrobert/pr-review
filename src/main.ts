@@ -488,16 +488,14 @@ function computeLists(): void {
   const effectiveQuery = activeTranslatedQuery() ?? currentFilterQuery();
   const needle = effectiveQuery.raw.toLowerCase();
   const now = Date.now();
-  const pasted = new Set(pastedOrder?.numbers ?? []);
   const nextMatches = new Map<string, MatchEvaluation>();
   const matching = pulls.filter((pull) => {
     const passesSmart =
-      pasted.has(pull.number) ||
-      (state.smartFilter === 'attention'
+      state.smartFilter === 'attention'
         ? isMergeStateSettled(pull) && needsAttention(pull)
         : state.smartFilter === 'tested'
           ? isTested(pull)
-          : matchesSmartFilter(pull, state.smartFilter, now));
+          : matchesSmartFilter(pull, state.smartFilter, now);
     if (!passesSmart) return false;
     if (effectiveQuery.isEmpty) return true;
     const evaluation = evaluateMatch(pull, effectiveQuery, {
@@ -537,21 +535,28 @@ function visiblePulls(): PullRequest[] {
 }
 
 let smartCountsSource: PullRequest[] | null = null;
+let smartCountsPasted: PastedOrder | null = null;
 let lastStatesVersion = -1;
 
+function smartCountScope(): PullRequest[] {
+  return pastedOrder == null ? state.pulls : applyPastedOrder(listedPulls(), pastedOrder);
+}
+
 function renderSmartCounts(): void {
-  if (smartCountsSource === state.pulls && lastStatesVersion === listVersion && dom.sort.value === state.sortOrder && dom.filterBar.querySelector('.chip.active')?.getAttribute('data-smart') === state.smartFilter) return;
+  if (smartCountsSource === state.pulls && smartCountsPasted === pastedOrder && lastStatesVersion === listVersion && dom.sort.value === state.sortOrder && dom.filterBar.querySelector('.chip.active')?.getAttribute('data-smart') === state.smartFilter) return;
   smartCountsSource = state.pulls;
+  smartCountsPasted = pastedOrder;
   lastStatesVersion = listVersion;
+  const scope = smartCountScope();
   const now = Date.now();
   const counts: Record<SmartFilter, number> = {
-    all: state.pulls.length,
-    ready: state.pulls.filter(isReady).length,
-    small: state.pulls.filter(isSmall).length,
-    recent: state.pulls.filter((pull) => isRecent(pull, now)).length,
-    attention: state.pulls.filter((pull) => isMergeStateSettled(pull) && needsAttention(pull)).length,
-    threads: state.pulls.filter((pull) => (pull.openThreads ?? 0) > 0).length,
-    tested: state.pulls.filter(isTested).length,
+    all: scope.length,
+    ready: scope.filter(isReady).length,
+    small: scope.filter(isSmall).length,
+    recent: scope.filter((pull) => isRecent(pull, now)).length,
+    attention: scope.filter((pull) => isMergeStateSettled(pull) && needsAttention(pull)).length,
+    threads: scope.filter((pull) => (pull.openThreads ?? 0) > 0).length,
+    tested: scope.filter(isTested).length,
   };
   dom.filterBar.querySelectorAll<HTMLElement>('[data-smart-count]').forEach((badge) => (badge.textContent = String(counts[badge.dataset.smartCount as SmartFilter])));
   dom.filterBar.querySelectorAll<HTMLElement>('[data-smart]').forEach((chip) => chip.classList.toggle('active', chip.dataset.smart === state.smartFilter));
@@ -2646,7 +2651,7 @@ function selectReady(): void {
 }
 
 function selectUnready(): void {
-  const unready = state.pulls.filter(needsAttention);
+  const unready = smartCountScope().filter(needsAttention);
   if (unready.length === 0) {
     toast('Every PR is ready');
     return;
@@ -2666,6 +2671,11 @@ function setSmartFilter(filter: SmartFilter): void {
   state.smartFilter = state.smartFilter === filter && filter !== 'all' ? 'all' : filter;
   localStorage.setItem('smartFilter', state.smartFilter);
   renderList();
+  if (pastedOrder != null && state.checkedIds.size > 0) {
+    const visible = new Set(visiblePulls().map((pull) => pull.id));
+    const hiddenChecked = [...state.checkedIds].filter((id) => !visible.has(id));
+    if (hiddenChecked.length > 0) setChecked(hiddenChecked, false);
+  }
   const first = visiblePulls()[0];
   if (first != null && !visiblePulls().some((pull) => pull.id === state.selectedId)) void select(first, 'replace');
 }
