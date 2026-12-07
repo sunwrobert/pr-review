@@ -1,16 +1,45 @@
 const SHOW_DELAY_MS = 350;
-const SHORTCUT_PATTERN = /\s{2,}(\S.*)$/;
+const TRAILING_SHORTCUT = /^(.*?)\s{2,}(.+)$/;
+const KEY_TOKEN = /^(?:Esc|Tab|Space|Enter|Home|End|PgUp|PgDn|F\d{1,2}|[⌘⇧⌥⌃←→↑↓↵⌫]|[^\s])$/i;
+const KEY_SPLITTER = /(Esc|Tab|Space|Enter|Home|End|PgUp|PgDn|F\d{1,2}|[⌘⇧⌥⌃←→↑↓↵⌫]|[^\s])/gi;
 
-function renderLabel(text: string): string {
+function parseShortcutCombos(tail: string): string[][] | null {
+  const rawCombos = tail.split(/\s*(?:\/|\bor\b)\s*/i).filter((part) => part !== '');
+  if (rawCombos.length === 0 || rawCombos.length > 3) return null;
+  const parsed: string[][] = [];
+  for (const combo of rawCombos) {
+    // Reject prose phrases (multiple words) — real combos are compact like `⌘↵`, `⇧H`, `Esc`, `g g`.
+    const words = combo.trim().split(/\s+/);
+    if (words.length > 2) return null;
+    const keys: string[] = [];
+    for (const word of words) {
+      const tokens = word.match(KEY_SPLITTER);
+      if (tokens == null || tokens.join('') !== word || tokens.length > 4) return null;
+      if (!tokens.every((token) => KEY_TOKEN.test(token))) return null;
+      // Reject ordinary multi-letter English words like "in" or "box" when they don't contain modifiers or named keys.
+      if (tokens.length > 1 && tokens.every((token) => /^[a-z]$/i.test(token))) return null;
+      keys.push(...tokens);
+    }
+    if (keys.length === 0 || keys.length > 4) return null;
+    parsed.push(keys);
+  }
+  return parsed;
+}
+
+export function renderTooltipLabel(text: string): string {
   const escape = (value: string): string => value.replace(/[&<>"']/g, (character) => `&#${character.charCodeAt(0)};`);
-  const match = text.match(SHORTCUT_PATTERN);
-  if (match == null) return `<span>${escape(text)}</span>`;
-  const label = text.slice(0, match.index).trim();
-  const keys = (match[1] ?? '')
-    .split(/\s*\/\s*/)
-    .map((combo) => [...combo.replace(/\s+/g, '')].map((key) => `<kbd>${escape(key)}</kbd>`).join(''))
-    .join('<span class="tip-or">/</span>');
-  return `<span>${escape(label)}</span><span class="tip-keys">${keys}</span>`;
+  const match = text.match(TRAILING_SHORTCUT);
+  if (match != null) {
+    const label = (match[1] ?? '').trim();
+    const combos = parseShortcutCombos((match[2] ?? '').trim());
+    if (label !== '' && combos != null) {
+      const keys = combos
+        .map((combo) => combo.map((key) => `<kbd>${escape(key)}</kbd>`).join(''))
+        .join('<span class="tip-or">/</span>');
+      return `<span class="tip-text">${escape(label)}</span><span class="tip-keys">${keys}</span>`;
+    }
+  }
+  return `<span class="tip-text">${escape(text)}</span>`;
 }
 
 function requestIdleCallbackSafe(callback: () => void): void {
@@ -42,7 +71,7 @@ export function enableTooltips(): void {
   const show = (target: HTMLElement): void => {
     const text = target.dataset.tip ?? '';
     if (text === '') return;
-    tip.innerHTML = renderLabel(text);
+    tip.innerHTML = renderTooltipLabel(text);
     tip.classList.remove('show');
     raiseAboveDialogs();
     tip.style.transition = 'none';
@@ -50,7 +79,7 @@ export function enableTooltips(): void {
     const width = tip.offsetWidth;
     const height = tip.offsetHeight;
     const below = rect.bottom + 8 + height < window.innerHeight;
-    const top = below ? rect.bottom + 8 : rect.top - height - 8;
+    const top = Math.max(8, Math.min(window.innerHeight - height - 8, below ? rect.bottom + 8 : rect.top - height - 8));
     const triggerCenter = rect.left + rect.width / 2;
     const left = Math.min(window.innerWidth - width - 8, Math.max(8, triggerCenter - width / 2));
     tip.style.left = `${Math.round(left)}px`;
@@ -67,7 +96,7 @@ export function enableTooltips(): void {
     if (title == null || title === '') return;
     element.dataset.tip = title;
     element.removeAttribute('title');
-    if (!element.hasAttribute('aria-label') && element.textContent?.trim() === '') element.setAttribute('aria-label', title.replace(SHORTCUT_PATTERN, '').trim());
+    if (!element.hasAttribute('aria-label') && element.textContent?.trim() === '') element.setAttribute('aria-label', title.replace(/\s{2,}\S.*$/, '').trim());
   };
 
   document.querySelectorAll<HTMLElement>('[title]').forEach(adopt);

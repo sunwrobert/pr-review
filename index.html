@@ -27,12 +27,12 @@
         <div class="filter-bar h-scroll" id="filter-bar">
           <button id="toggle-grouping" class="chip" title="Cycle grouping: Repo / Area / Status / Off  ⇧T"><i data-icon="group"></i><span id="grouping-label">Group</span> <kbd>⇧</kbd><kbd>T</kbd></button>
           <button id="open-triage" class="chip chip-agent" title="Copy an agent prompt to fix every PR that needs attention  ⇧X"><i data-icon="sparkles"></i>Fix <kbd>⇧</kbd><kbd>X</kbd></button>
-          <button id="pasted-order" class="chip chip-pasted" hidden title="Showing only your pasted list (paste with ⌘V) · clear  Esc or ⌥⌫"><i data-icon="group"></i>Pasted <span class="pasted-count chip-count"></span><span class="pasted-clear" title="Show every PR again  Esc or ⌥⌫">×</span></button>
+          <button id="pasted-order" class="chip chip-pasted" hidden title="Showing only your pasted list (⌘V) · clear  Esc / ⌥⌫"><i data-icon="group"></i>Pasted <span class="pasted-count chip-count"></span><span class="pasted-clear" title="Show every PR again  Esc / ⌥⌫">×</span></button>
           <span class="chip-sep"></span>
           <button data-smart="all" class="chip active" title="Show all  ⌥0">All <span class="chip-count" data-smart-count="all"></span></button>
           <button data-smart="ready" class="chip" title="Ready: green, mergeable, no changes requested  ⌥1"><i class="dot ok"></i>Ready <span class="chip-count" data-smart-count="ready"></span></button>
-          <button data-smart="threads" class="chip chip-threads" title="PRs with unresolved review threads  ⌥6 · resolve them in a PR  ⇧C"><i data-icon="comment"></i>Threads <span class="chip-count" data-smart-count="threads"></span></button>
-          <button data-smart="attention" class="chip chip-attention" title="Show unready PRs  ⌥4 · select them all  ⇧U"><i class="dot bad"></i>Unready <span class="chip-count" data-smart-count="attention"></span></button>
+          <button data-smart="threads" class="chip chip-threads" title="PRs with unresolved review threads (⇧C resolves)  ⌥6"><i data-icon="comment"></i>Threads <span class="chip-count" data-smart-count="threads"></span></button>
+          <button data-smart="attention" class="chip chip-attention" title="Show unready PRs (⇧U selects all)  ⌥4"><i class="dot bad"></i>Unready <span class="chip-count" data-smart-count="attention"></span></button>
           <span id="ai-status" class="ai-status off" title="Smart sort uses built-in rules">Rules</span>
           <select id="sort" class="sort" title="Sort order  ⇧S">
             <option value="smart">Smart</option>
@@ -46,7 +46,7 @@
         <div id="bulk-bar" hidden>
           <div class="bulk-row">
             <span id="bulk-count"></span>
-            <button id="bulk-clear" class="ghost bulk-clear" title="Clear selection  Esc or ⌫" aria-label="Clear selection">× <kbd>⌫</kbd></button>
+            <button id="bulk-clear" class="ghost bulk-clear" title="Clear selection  Esc / ⌫" aria-label="Clear selection">× <kbd>⌫</kbd></button>
             <button id="bulk-all" class="ghost" title="Select all visible  ⌘A">All <kbd>⌘</kbd><kbd>A</kbd></button>
             <button id="bulk-ready" class="ghost" title="Select every Ready PR  ⇧R">Ready <kbd>⇧</kbd><kbd>R</kbd></button>
             <button id="bulk-unready" class="ghost" title="Select every PR that needs attention  ⇧U">Unready <kbd>⇧</kbd><kbd>U</kbd></button>
@@ -184,7 +184,7 @@
         <label class="triage-prompt"><span>Message for each Devin session</span><textarea id="triage-message" rows="2" spellcheck="true" placeholder="Fix CI and merge conflicts if any"></textarea></label>
         <menu>
           <button value="cancel" class="ghost">Cancel <kbd>esc</kbd></button>
-          <button value="devin" id="triage-devin" class="ghost triage-devin" title="Send the message above to each picked PR's Devin session  ↵ in the message box, ⌘↵ anywhere"><svg class="devin-logo" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M5.9 1.6 8.3 3v2.8L5.9 7.2 3.5 5.8V3zM11.1 4.6l2.4 1.4v2.8l-2.4 1.4-2.4-1.4V6zM5.9 8.8l2.4 1.4V13l-2.4 1.4L3.5 13v-2.8z"/><path d="M8.2 5.7 8.9 6.2M8.2 10.3 8.9 9.8" stroke="currentColor" stroke-width="1.2"/></svg><span id="triage-devin-label">Send to Devin</span> <kbd>⌘</kbd><kbd>↵</kbd></button>
+          <button value="devin" id="triage-devin" class="ghost triage-devin" title="Send message to each picked Devin session (↵ in box)  ⌘↵"><svg class="devin-logo" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M5.9 1.6 8.3 3v2.8L5.9 7.2 3.5 5.8V3zM11.1 4.6l2.4 1.4v2.8l-2.4 1.4-2.4-1.4V6zM5.9 8.8l2.4 1.4V13l-2.4 1.4L3.5 13v-2.8z"/><path d="M8.2 5.7 8.9 6.2M8.2 10.3 8.9 9.8" stroke="currentColor" stroke-width="1.2"/></svg><span id="triage-devin-label">Send to Devin</span> <kbd>⌘</kbd><kbd>↵</kbd></button>
           <button value="copy" id="triage-copy" class="primary">Copy prompt <kbd>↵</kbd></button>
         </menu>
       </form>
