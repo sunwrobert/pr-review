@@ -55,7 +55,7 @@ describe('status invariants', () => {
         const reasons = attentionReasons(pull);
         expect(new Set(reasons).size).toBe(reasons.length);
         expect([...reasons].sort((left, right) => ATTENTION_ORDER.indexOf(left) - ATTENTION_ORDER.indexOf(right))).toEqual(reasons);
-        if (isReady(pull) && pull.reviewDecision === 'APPROVED') expect(needsAttention(pull)).toBe(false);
+        if (isReady(pull)) expect(needsAttention(pull)).toBe(false);
         if (needsAttention(pull)) expect(pull.queueEntry == null && !pull.isDraft).toBe(true);
       }),
       RUNS,

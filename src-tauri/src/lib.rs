@@ -9,6 +9,7 @@ const QUEUE_FIELDS: &str = r#"
   id number title url isDraft
   createdAt updatedAt additions deletions changedFiles
   headRefName headRefOid baseRefName reviewDecision
+  latestOpinionatedReviews(last: 10) { nodes { state } }
   mergeQueueEntry { position state }
   author { login avatarUrl }
   repository { nameWithOwner }
@@ -38,6 +39,7 @@ const QUEUE_VIEWER_FIELDS: &str = r#"
 const QUEUE_DETAIL_FIELDS: &str = r#"
 ... on PullRequest {
   id additions deletions changedFiles reviewDecision
+  latestOpinionatedReviews(last: 10) { nodes { state } }
   mergeQueueEntry { position state }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
   stackEntry { position }
@@ -499,6 +501,34 @@ static QUEUE_DETAIL_CACHE: tokio::sync::Mutex<Option<std::collections::HashMap<S
 
 const STATIC_DETAIL_KEYS: [&str; 6] = ["additions", "deletions", "changedFiles", "reviewDecision", "stackEntry", "stack"];
 
+/// GitHub leaves `reviewDecision` null on repos without a branch-protection review rule even after reviewers approve.
+/// Derive `APPROVED` / `CHANGES_REQUESTED` from `latestOpinionatedReviews` only when `reviewDecision` is null, and drop the helper field.
+fn normalize_review_decision(node: &mut serde_json::Value) {
+    let Some(obj) = node.as_object_mut() else { return };
+    let opinionated = obj.remove("latestOpinionatedReviews");
+    let has_decision = obj.get("reviewDecision").and_then(serde_json::Value::as_str).is_some();
+    if has_decision {
+        return;
+    }
+    let Some(reviews) = opinionated.as_ref().and_then(|value| value["nodes"].as_array()) else {
+        return;
+    };
+    let mut approved = false;
+    for review in reviews {
+        match review["state"].as_str() {
+            Some("CHANGES_REQUESTED") => {
+                obj.insert("reviewDecision".to_string(), serde_json::Value::String("CHANGES_REQUESTED".to_string()));
+                return;
+            }
+            Some("APPROVED") => approved = true,
+            _ => {}
+        }
+    }
+    if approved {
+        obj.insert("reviewDecision".to_string(), serde_json::Value::String("APPROVED".to_string()));
+    }
+}
+
 /// Splits search nodes into PRs needing full detail hydration vs unchanged non-stacked PRs that only need live queue/check state.
 fn partition_for_hydration(
     cache: &std::collections::HashMap<String, CachedPullDetail>,
@@ -778,8 +808,9 @@ async fn queue(kind: QueueKind) -> Result<String, String> {
             failures += 1;
             continue;
         };
-        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-        for node in parsed["data"]["nodes"].as_array().into_iter().flatten() {
+        let mut parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        for node in parsed["data"]["nodes"].as_array_mut().into_iter().flatten() {
+            normalize_review_decision(node);
             let Some(obj) = node.as_object() else { continue };
             let Some(id) = obj.get("id").and_then(serde_json::Value::as_str) else { continue };
             if is_full {
@@ -1137,7 +1168,16 @@ async fn pull(repo: String, number: u64) -> Result<String, String> {
     validate_repo(&repo)?;
     let (owner, name) = repo.split_once('/').ok_or("invalid repository")?;
     let query = format!("query($owner: String!, $name: String!, $number: Int!) {{ repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ state {QUEUE_FIELDS} stack {{ baseRefName entries(first: 100) {{ nodes {{ position pullRequest {{ state {QUEUE_FIELDS} }} }} }} }} }} }} }}");
-    graphql(&query, serde_json::json!({ "owner": owner, "name": name, "number": number })).await
+    let raw = graphql(&query, serde_json::json!({ "owner": owner, "name": name, "number": number })).await?;
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let pr = &mut parsed["data"]["repository"]["pullRequest"];
+    normalize_review_decision(pr);
+    if let Some(entries) = pr["stack"]["entries"]["nodes"].as_array_mut() {
+        for entry in entries {
+            normalize_review_decision(&mut entry["pullRequest"]);
+        }
+    }
+    Ok(parsed.to_string())
 }
 
 /// Open pulls stacked directly on `head` (above) and the open pull whose head is `base` (below).
@@ -1149,7 +1189,16 @@ async fn stack_neighbors(repo: String, head: String, base: String) -> Result<Str
     }
     let (owner, name) = repo.split_once('/').ok_or("invalid repository")?;
     let query = format!("query($owner: String!, $name: String!, $head: String!, $base: String!) {{ repository(owner: $owner, name: $name) {{ above: pullRequests(baseRefName: $head, states: OPEN, first: 20) {{ nodes {{ {QUEUE_FIELDS} }} }} below: pullRequests(headRefName: $base, states: OPEN, first: 5) {{ nodes {{ {QUEUE_FIELDS} }} }} }} }}");
-    graphql(&query, serde_json::json!({ "owner": owner, "name": name, "head": head, "base": base })).await
+    let raw = graphql(&query, serde_json::json!({ "owner": owner, "name": name, "head": head, "base": base })).await?;
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    for key in ["above", "below"] {
+        if let Some(nodes) = parsed["data"]["repository"][key]["nodes"].as_array_mut() {
+            for node in nodes {
+                normalize_review_decision(node);
+            }
+        }
+    }
+    Ok(parsed.to_string())
 }
 
 #[tauri::command]
@@ -2089,7 +2138,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_graphql_error, encode_base64, etag_store, extract_body_excerpt, extract_devin_org_id, fold_check_nodes, github_error_detail, graphql_errors_only, image_mime_for_path, parse_devin_credentials, parse_github_file_url, parse_last_page, parse_required_check_rules, partition_for_hydration, summarize_checks, CachedPullDetail, DevinCredentials, GithubError, LatestCheck};
+    use super::{classify_graphql_error, encode_base64, etag_store, extract_body_excerpt, extract_devin_org_id, fold_check_nodes, github_error_detail, graphql_errors_only, image_mime_for_path, normalize_review_decision, parse_devin_credentials, parse_github_file_url, parse_last_page, parse_required_check_rules, partition_for_hydration, summarize_checks, CachedPullDetail, DevinCredentials, GithubError, LatestCheck};
 
     /// Talks to the real GitHub API with gh's token: `cargo test -- --ignored live_github --nocapture`.
     #[tokio::test]
@@ -2241,6 +2290,38 @@ mod tests {
             "A merge request already exists for this pull request."
         );
         assert_eq!(github_error_detail(r#"{"message":"Pull Request is not mergeable"}"#), "Pull Request is not mergeable");
+    }
+
+    #[test]
+    fn normalizes_null_review_decision_from_latest_opinionated_reviews() {
+        let mut approved = serde_json::json!({
+            "reviewDecision": null,
+            "latestOpinionatedReviews": { "nodes": [{ "state": "APPROVED" }] }
+        });
+        normalize_review_decision(&mut approved);
+        assert_eq!(approved["reviewDecision"], "APPROVED");
+        assert!(approved.get("latestOpinionatedReviews").is_none());
+
+        let mut mixed = serde_json::json!({
+            "reviewDecision": null,
+            "latestOpinionatedReviews": { "nodes": [{ "state": "APPROVED" }, { "state": "CHANGES_REQUESTED" }] }
+        });
+        normalize_review_decision(&mut mixed);
+        assert_eq!(mixed["reviewDecision"], "CHANGES_REQUESTED");
+
+        let mut protected = serde_json::json!({
+            "reviewDecision": "REVIEW_REQUIRED",
+            "latestOpinionatedReviews": { "nodes": [{ "state": "APPROVED" }] }
+        });
+        normalize_review_decision(&mut protected);
+        assert_eq!(protected["reviewDecision"], "REVIEW_REQUIRED");
+
+        let mut none = serde_json::json!({
+            "reviewDecision": null,
+            "latestOpinionatedReviews": { "nodes": [] }
+        });
+        normalize_review_decision(&mut none);
+        assert!(none["reviewDecision"].is_null());
     }
 
     #[tokio::test]

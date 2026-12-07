@@ -32,12 +32,14 @@ export function isMergeStateKnown(pull: PullRequest): boolean {
 
 export function isMergeable(pull: PullRequest): boolean {
   if (pull.isDraft || pull.mergeable === 'CONFLICTING') return false;
-  return pull.mergeStateStatus === 'CLEAN' || pull.mergeStateStatus === 'HAS_HOOKS';
+  if (pull.mergeStateStatus === 'CLEAN' || pull.mergeStateStatus === 'HAS_HOOKS') return true;
+  // GitHub reports UNSTABLE when only optional (non-required) checks failed/cancelled while all required checks passed.
+  return pull.mergeStateStatus === 'UNSTABLE' && pull.failingRequired != null && pull.failingRequired.length === 0;
 }
 
 export function isReady(pull: PullRequest): boolean {
   if (pull.queueEntry != null) return false;
-  return isGreen(pull) && isMergeable(pull) && pull.reviewDecision !== 'CHANGES_REQUESTED';
+  return isApproved(pull) && isGreen(pull) && isMergeable(pull);
 }
 
 export function isSmall(pull: PullRequest): boolean {

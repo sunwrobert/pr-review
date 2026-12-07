@@ -1759,13 +1759,17 @@ function toggleCurrentFile(): void {
   if (file != null) diffView.toggle(file.id);
 }
 
-const mergeStateCache = new Map<string, { updatedAt: string; fetchedAt: number; state: MergeState }>();
+const mergeStateCache = new Map<string, { fingerprint: string; fetchedAt: number; state: MergeState }>();
 /** A PR's updatedAt does not change when its base branch moves, so conflicts can appear on an untouched PR; re-check after this long. */
 const MERGE_STATE_MAX_AGE_MS = 3 * 60_000;
 
+function mergeStateFingerprint(pull: PullRequest): string {
+  return `${pull.updatedAt}|${pull.headRefOid ?? ''}|${pull.checkState ?? ''}|${pull.reviewDecision ?? ''}|${pull.queueEntry != null ? '1' : '0'}`;
+}
+
 function cachedMergeState(pull: PullRequest): MergeState | null {
   const cached = mergeStateCache.get(pull.id);
-  if (cached == null || cached.updatedAt !== pull.updatedAt || Date.now() - cached.fetchedAt > MERGE_STATE_MAX_AGE_MS) return null;
+  if (cached == null || cached.fingerprint !== mergeStateFingerprint(pull) || Date.now() - cached.fetchedAt > MERGE_STATE_MAX_AGE_MS) return null;
   return cached.state;
 }
 
@@ -1888,7 +1892,7 @@ function applyMergeStates(updates: MergeStateUpdate[]): void {
       };
       if (next.mergeStateStatus !== 'UNKNOWN' && next.failingRequired != null) {
         mergeStateCache.set(next.id, {
-          updatedAt: next.updatedAt,
+          fingerprint: mergeStateFingerprint(next),
           fetchedAt: Date.now(),
           state: {
             id: next.id,
@@ -1989,7 +1993,7 @@ function restoreSavedQueues(): void {
         }
         if (pull.mergeStateStatus !== 'UNKNOWN' && pull.failingRequired != null && !mergeStateCache.has(pull.id)) {
           mergeStateCache.set(pull.id, {
-            updatedAt: pull.updatedAt,
+            fingerprint: mergeStateFingerprint(pull),
             fetchedAt: saved.at,
             state: {
               id: pull.id,
@@ -2203,6 +2207,9 @@ function refresh(kind: QueueKind, isForced = false): Promise<void> {
   const running = inFlight.get(kind);
   if (running != null) return running;
   if (!isForced && Date.now() - (lastFetchedAt.get(kind) ?? 0) < MIN_REFRESH_GAP_MS) return Promise.resolve();
+  if (isForced) {
+    for (const pull of queueCache.get(kind) ?? []) mergeStateCache.delete(pull.id);
+  }
   const generation = (refreshGeneration.get(kind) ?? 0) + 1;
   refreshGeneration.set(kind, generation);
   const isCurrent = (): boolean => refreshGeneration.get(kind) === generation;
@@ -2212,7 +2219,8 @@ function refresh(kind: QueueKind, isForced = false): Promise<void> {
       lastRefreshError.delete(kind);
       lastFetchedAt.set(kind, Date.now());
       const merged = pulls.map((pull) => {
-        const withState = mergeStateCache.has(pull.id) && mergeStateCache.get(pull.id)?.updatedAt === pull.updatedAt ? { ...pull, ...mergeStateCache.get(pull.id)?.state } : pull;
+        const cachedState = cachedMergeState(pull);
+        const withState = cachedState != null ? { ...pull, ...cachedState } : pull;
         const cachedExcerpt = bodyExcerptCache.get(pull.id);
         const withExcerpt =
           cachedExcerpt != null && cachedExcerpt.updatedAt === pull.updatedAt

@@ -153,6 +153,35 @@ describe('filter relevance ranking', () => {
     expect(evaluateMatch(draft, q, { now: NOW, semanticScore: 0.99 }).score).toBe(0);
   });
 
+  test('searching "test" or boilerplate tokens ignores .test.tsx / .spec.ts suffixes, src/index paths, and template body noise while file: and literals still work', () => {
+    const featureWithTestFile = makePull({
+      id: 'feat',
+      title: 'fix(desktop): show a streaming reply only once',
+      headRefName: 'sunwrobert/keep-streamed-reply-single',
+      filePaths: ['apps/desktop/src/renderer/chat/transcript.tsx', 'apps/desktop/src/renderer/chat/transcript.test.tsx'],
+      bodyExcerpt: '## Summary\nFixes duplicate streaming replies.\n## Test plan\nRan bun test across transcript tests.',
+    });
+    const actualTestPr = makePull({
+      id: 'real-test',
+      title: 'test(ori-store): add Linux LD_PRELOAD fault-injection tests',
+      headRefName: 'sunwrobert/ori-store-fault-tests',
+      filePaths: ['crates/ori-store/src/lib.rs'],
+    });
+
+    expect(evaluateLocalMatch(featureWithTestFile, parseFilterQuery('test')).score).toBe(0);
+    expect(evaluateLocalMatch(featureWithTestFile, parseFilterQuery('tsx')).score).toBe(0);
+    expect(evaluateLocalMatch(featureWithTestFile, parseFilterQuery('src')).score).toBe(0);
+    expect(evaluateLocalMatch(actualTestPr, parseFilterQuery('test')).score).toBeGreaterThan(700);
+    // Domain name inside a `.test.tsx` file path still matches!
+    expect(evaluateLocalMatch(featureWithTestFile, parseFilterQuery('transcript')).kind).toBe('file');
+    // Explicit `file:` qualifier or punctuated literal still matches `.test.tsx`
+    expect(evaluateLocalMatch(featureWithTestFile, parseFilterQuery('file:.test.tsx')).score).toBeGreaterThan(0);
+    expect(evaluateLocalMatch(featureWithTestFile, parseFilterQuery('.test.tsx')).kind).toBe('file');
+    // `-test` excludes test PRs without hiding feature PRs that added unit tests
+    expect(passesHardConstraints(featureWithTestFile, parseFilterQuery('-test'))).toBe(true);
+    expect(passesHardConstraints(actualTestPr, parseFilterQuery('-test'))).toBe(false);
+  });
+
   test('highlightTitleHtml marks matched tokens safely without highlighting mid-word short tokens', () => {
     const escape = (s: string) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;');
     expect(highlightTitleHtml('fix: handle <Stripe> webhook', parseFilterQuery('stripe webhook'), escape)).toBe(

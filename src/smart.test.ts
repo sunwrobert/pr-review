@@ -30,12 +30,16 @@ function pull(overrides: Partial<PullRequest>): PullRequest {
 }
 
 describe('isReady', () => {
-  test('green, clean and not rejected is ready', () => {
+  test('approved, green, and clean (or unstable with only optional check failures) is ready', () => {
     expect(isReady(pull({}))).toBe(true);
+    expect(isReady(pull({ mergeStateStatus: 'UNSTABLE', checkState: 'FAILURE', failingRequired: [], failingOptional: 1 }))).toBe(true);
   });
 
-  test('failing checks, conflicts, drafts, blocked rules and change requests are not ready', () => {
+  test('unapproved, failing required checks, conflicts, drafts, blocked rules and change requests are not ready', () => {
+    expect(isReady(pull({ reviewDecision: null }))).toBe(false);
+    expect(isReady(pull({ reviewDecision: 'REVIEW_REQUIRED' }))).toBe(false);
     expect(isReady(pull({ checkState: 'FAILURE' }))).toBe(false);
+    expect(isReady(pull({ mergeStateStatus: 'UNSTABLE', checkState: 'FAILURE', failingRequired: ['typecheck'] }))).toBe(false);
     expect(isReady(pull({ mergeable: 'CONFLICTING' }))).toBe(false);
     expect(isReady(pull({ isDraft: true }))).toBe(false);
     expect(isReady(pull({ mergeStateStatus: 'BLOCKED' }))).toBe(false);

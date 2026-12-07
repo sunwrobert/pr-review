@@ -65,6 +65,37 @@ const QUALIFIER_ALIASES: Record<string, QualifierKey> = {
 /** Short unquoted tokens (<= 4 chars, e.g. `ori`, `mcp`, `api`, `ui`, `db`) only match at word starts, never mid-word (`historical`, `priority`, `stories`). */
 const SHORT_WORD_START_LIMIT = 4;
 
+/** Compound suffixes & extensions stripped from file paths for plain-word search (still searchable via `file:` or punctuated terms like `.test.tsx`). */
+const FILE_SUFFIX_NOISE = /(?:\.(?:test|spec|tests|specs|stories|story|snap|snapshot|fixture|fixtures|mock|mocks|e2e|unit|integration|bench|d|config|types))*\.[a-z0-9]{1,8}$/i;
+
+/** Ubiquitous path/code/template words that flood file & body matches (e.g. searching `test` shouldn't match every PR with `*.test.tsx` or `## Test plan`). */
+const BOILERPLATE_WORDS = new Set([
+  'test', 'tests', 'testing', 'tested', 'spec', 'specs',
+  'mock', 'mocks', 'fixture', 'fixtures', 'story', 'stories', 'snap', 'snapshot', 'snapshots',
+  'src', 'lib', 'app', 'apps', 'pkg', 'package', 'packages', 'project', 'projects', 'service', 'services',
+  'dist', 'build', 'public', 'internal', 'common', 'shared', 'core',
+  'index', 'mod', 'main', 'util', 'utils', 'helper', 'helpers', 'type', 'types', 'config', 'file', 'files', 'code',
+  'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'rs', 'py', 'go', 'md', 'mdx', 'json', 'css', 'scss', 'html', 'yml', 'yaml', 'toml', 'sql', 'sh',
+  'fix', 'fixes', 'fixed', 'add', 'adds', 'added', 'update', 'updates', 'updated', 'remove', 'removed', 'change', 'changes',
+  'check', 'checks', 'lint', 'plan', 'summary', 'verify', 'verified', 'verification', 'review', 'pr', 'pull', 'request', 'branch', 'commit', 'merge', 'merged',
+]);
+
+function isBoilerplateTerm(term: TextTerm): boolean {
+  return !term.quoted && !/[^a-z0-9]/.test(term.raw) && BOILERPLATE_WORDS.has(term.raw);
+}
+
+/** Strips extensions, `.test.tsx`/`.spec.ts` suffixes, and boilerplate directory segments so plain-word search only hits meaningful module names. */
+function meaningfulFileWords(paths: readonly string[]): string[] {
+  const words: string[] = [];
+  for (const path of paths) {
+    const cleaned = path.replace(FILE_SUFFIX_NOISE, '');
+    for (const word of extractWords(cleaned)) {
+      if (!BOILERPLATE_WORDS.has(word)) words.push(word);
+    }
+  }
+  return words;
+}
+
 function compactText(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
@@ -403,14 +434,15 @@ interface PullSearchFields {
   compactMeta: string;
   metaWords: string[];
   filesJoined: string;
-  compactFiles: string;
-  fileWords: string[];
+  meaningfulFileText: string;
+  compactMeaningfulFiles: string;
+  meaningfulFileWords: string[];
   body: string;
   compactBody: string;
   bodyWords: string[];
-  full: string;
-  compactFull: string;
-  fullWords: string[];
+  metaAndBody: string;
+  compactMetaAndBody: string;
+  metaAndBodyWords: string[];
 }
 
 function pullFields(pull: PullRequest): PullSearchFields {
@@ -420,18 +452,18 @@ function pullFields(pull: PullRequest): PullSearchFields {
   const scope = conventionalScope(pull.title);
   const metaRaw = `${pull.title} ${repoFull} #${pull.number} ${pull.author?.login ?? ''} ${pull.headRefName} ${pull.baseRefName}`;
   const meta = metaRaw.toLowerCase();
-  const filesRaw = (pull.filePaths ?? []).join(' ');
-  const filesJoined = filesRaw.toLowerCase();
+  const filePaths = pull.filePaths ?? [];
+  const filesJoined = filePaths.join(' ').toLowerCase();
+  const cleanFileWords = meaningfulFileWords(filePaths);
+  const meaningfulFileText = cleanFileWords.join(' ');
   const bodyRaw = pull.bodyExcerpt ?? '';
   const body = bodyRaw.toLowerCase();
-  const full = `${meta}${filesJoined === '' ? '' : ` ${filesJoined}`}${body === '' ? '' : ` ${body}`}`;
 
   const titleWords = extractWords(pull.title);
   const repoWords = extractWords(repoFull);
   const metaWords = extractWords(metaRaw);
-  const fileWords = filesRaw === '' ? [] : extractWords(filesRaw);
   const bodyWords = bodyRaw === '' ? [] : extractWords(bodyRaw);
-  const fullWords = [...metaWords, ...fileWords, ...bodyWords];
+  const metaAndBody = body === '' ? meta : `${meta} ${body}`;
 
   return {
     title,
@@ -444,21 +476,31 @@ function pullFields(pull: PullRequest): PullSearchFields {
     compactMeta: compactText(meta),
     metaWords,
     filesJoined,
-    compactFiles: compactText(filesJoined),
-    fileWords,
+    meaningfulFileText,
+    compactMeaningfulFiles: compactText(meaningfulFileText),
+    meaningfulFileWords: cleanFileWords,
     body,
     compactBody: compactText(body),
     bodyWords,
-    full,
-    compactFull: compactText(full),
-    fullWords,
+    metaAndBody,
+    compactMetaAndBody: compactText(metaAndBody),
+    metaAndBodyWords: [...metaWords, ...bodyWords],
   };
 }
 
 function clauseHardPass(pull: PullRequest, clause: FilterClause, fields: PullSearchFields, isStacked: boolean, now: number): boolean {
   if (clause.qualifiers.some((qualifier) => !matchesQualifier(pull, qualifier, isStacked, now))) return false;
   if (clause.negativeText.length === 0) return true;
-  return clause.negativeText.every((term) => !termMatchesText(term, fields.fullWords, fields.full, fields.compactFull));
+  return clause.negativeText.every((term) => {
+    // Negating boilerplate like `-test` excludes test PRs by title/branch/repo without hiding feature PRs that include `.test.tsx` or `## Test plan`.
+    if (isBoilerplateTerm(term)) return !termMatchesText(term, fields.metaWords, fields.meta, fields.compactMeta);
+    if (termMatchesText(term, fields.metaAndBodyWords, fields.metaAndBody, fields.compactMetaAndBody)) return false;
+    if (fields.filesJoined === '') return true;
+    const isPathLiteral = /[^a-z0-9]/.test(term.raw);
+    return isPathLiteral
+      ? !fields.filesJoined.includes(term.raw)
+      : !termMatchesText(term, fields.meaningfulFileWords, fields.meaningfulFileText, fields.compactMeaningfulFiles);
+  });
 }
 
 function evaluateClause(pull: PullRequest, clause: FilterClause, fields: PullSearchFields, isStacked: boolean, now: number): MatchEvaluation {
@@ -516,24 +558,39 @@ function evaluateClause(pull: PullRequest, clause: FilterClause, fields: PullSea
     return { score: 420, kind: 'meta' };
   }
 
-  // 7. Touched file paths match (word-start for short tokens, substring allowed for >= 5 chars)
+  // 7. Touched file paths match (plain words ignore extensions, `.test.tsx`/`.spec.ts` suffixes, and boilerplate folders; punctuated path literals like `.test.tsx` match raw paths)
   if (fields.filesJoined !== '') {
-    const combinedWords = [...fields.metaWords, ...fields.fileWords];
-    const combinedText = `${fields.meta} ${fields.filesJoined}`;
-    const combinedCompact = `${fields.compactMeta}${fields.compactFiles}`;
-    if (terms.every((term) => termMatchesText(term, combinedWords, combinedText, combinedCompact))) {
+    const fileTermMatches = (term: TextTerm): boolean => {
+      if (termMatchesText(term, fields.metaWords, fields.meta, fields.compactMeta)) return true;
+      if (isBoilerplateTerm(term)) return false;
+      if (/[^a-z0-9]/.test(term.raw)) return fields.filesJoined.includes(term.raw);
+      return termMatchesText(term, fields.meaningfulFileWords, fields.meaningfulFileText, fields.compactMeaningfulFiles);
+    };
+    if (terms.every(fileTermMatches)) {
       const matchedFile = (pull.filePaths ?? []).find((path) => {
         const lower = path.toLowerCase();
-        const words = extractWords(path);
-        const compact = compactText(lower);
-        return terms.some((term) => termMatchesText(term, words, lower, compact));
+        const words = meaningfulFileWords([path]);
+        const text = words.join(' ');
+        const compact = compactText(text);
+        return terms.some((term) => {
+          if (isBoilerplateTerm(term)) return false;
+          if (/[^a-z0-9]/.test(term.raw)) return lower.includes(term.raw);
+          return termMatchesText(term, words, text, compact);
+        });
       });
       return { score: 320, kind: 'file', matchedFile };
     }
   }
 
-  // 8. PR body excerpt match (exact word match for <=3-char tokens so `ori` never matches `original`/`origin` in prose)
-  if (fields.body !== '' && terms.every((term) => termMatchesText(term, fields.fullWords, fields.full, fields.compactFull, false, true))) {
+  // 8. PR body excerpt match (skip boilerplate words like `test`/`summary`/`plan` that appear in nearly every PR template; exact word match for <=3-char tokens)
+  if (
+    fields.body !== '' &&
+    terms.every((term) =>
+      isBoilerplateTerm(term)
+        ? termMatchesText(term, fields.metaWords, fields.meta, fields.compactMeta)
+        : termMatchesText(term, fields.metaAndBodyWords, fields.metaAndBody, fields.compactMetaAndBody, false, true),
+    )
+  ) {
     const inTitle = terms.filter((term) => termStartsWord(term, fields.titleWords, fields.title)).length;
     return { score: 220 + inTitle * 20, kind: 'body' };
   }
