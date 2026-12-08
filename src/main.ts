@@ -3352,18 +3352,21 @@ function toggleTriageAtCursor(): void {
 
 function openTriage(): void {
   const hasSelection = state.checkedIds.size > 0;
-  const scope = hasSelection ? checkedPulls() : state.pulls;
+  const filtered = filteredPulls().filter((pull) => !leaving.has(pull.id));
+  const isFiltered = !hasSelection && (state.filter.trim() !== '' || state.smartFilter !== 'all' || pastedOrder != null);
+  const scope = hasSelection ? checkedPulls() : filtered;
   triagePulls = scope.filter(isTriageCandidate);
   triageExcluded.clear();
   const attentionCount = triagePulls.filter((pull) => !pull.isDraft).length;
   if (!hasSelection && attentionCount > 0) triagePulls.filter((pull) => pull.isDraft).forEach((pull) => triageExcluded.add(pull.id));
   if (triagePulls.length === 0) {
-    toast(hasSelection ? 'Nothing in the selection needs attention' : 'Every PR is approved, green and conflict-free');
+    toast(hasSelection ? 'Nothing in the selection needs attention' : isFiltered ? 'Nothing in the filtered list needs attention' : 'Every PR is approved, green and conflict-free');
     return;
   }
   const draftCount = triagePulls.length - attentionCount;
   const draftNote = draftCount > 0 ? ` · ${draftCount} draft${draftCount === 1 ? '' : 's'}` : '';
-  dom.triageTitle.textContent = `${attentionCount} PR${attentionCount === 1 ? '' : 's'} need attention${draftNote}${hasSelection ? ' in selection' : ''}`;
+  const scopeNote = hasSelection ? ' in selection' : isFiltered ? ' in filtered list' : '';
+  dom.triageTitle.textContent = `${attentionCount} PR${attentionCount === 1 ? '' : 's'} need attention${draftNote}${scopeNote}`;
   const reasons = triageSectionReasons();
   dom.triageSummary.innerHTML = reasons.map((reason) => {
     const meta = TRIAGE_META[reason];
