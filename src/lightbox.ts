@@ -49,8 +49,8 @@ export function collectMedia(root: HTMLElement): MediaItem[] {
     }
     if (element instanceof HTMLImageElement) {
       const originalSrc = element.dataset.originalSrc;
-      const isHydratedBlob = element.src.startsWith('blob:') && originalSrc != null && isHttps(originalSrc);
-      if (element.closest('.avatar, .byline') != null || (!isHttps(element.src) && !isHydratedBlob) || element.classList.contains('emoji')) return;
+      const isHydratedPrivate = (element.src.startsWith('data:image/') || element.src.startsWith('blob:')) && originalSrc != null && isHttps(originalSrc);
+      if (element.closest('.avatar, .byline') != null || (!isHttps(element.src) && !isHydratedPrivate) || element.classList.contains('emoji')) return;
       const link = element.closest('a');
       const linked = link?.href != null ? linkKind(link.href) : null;
       if (linked === 'video' || linked === 'html') add({ kind: linked, url: link?.href ?? '', label: labelFor(element, 'Linked media'), source: element });

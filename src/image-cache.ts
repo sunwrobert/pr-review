@@ -15,37 +15,23 @@ export function isGitHubRepoImageUrl(url: string): boolean {
 }
 
 const MAX_PRIVATE_IMAGES = 160;
-const privateBlobUrls = new Map<string, string>();
+const privateDataUrls = new Map<string, string>();
 const privateInFlight = new Map<string, Promise<string | null>>();
 
-function dataUrlToBlobUrl(dataUrl: string): string {
-  const comma = dataUrl.indexOf(',');
-  const header = dataUrl.slice(0, comma);
-  const mime = /^data:([^;]+)/.exec(header)?.[1] ?? 'application/octet-stream';
-  const binary = atob(dataUrl.slice(comma + 1));
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return URL.createObjectURL(new Blob([bytes], { type: mime }));
-}
-
 function loadPrivateImage(url: string): Promise<string | null> {
-  const cached = privateBlobUrls.get(url);
+  const cached = privateDataUrls.get(url);
   if (cached != null) return Promise.resolve(cached);
   const existing = privateInFlight.get(url);
   if (existing != null) return existing;
   const pending = invoke<string>('github_image', { url })
     .then((dataUrl) => {
-      const blobUrl = dataUrl.startsWith('data:') ? dataUrlToBlobUrl(dataUrl) : dataUrl;
-      privateBlobUrls.set(url, blobUrl);
-      if (privateBlobUrls.size > MAX_PRIVATE_IMAGES) {
-        const oldestKey = privateBlobUrls.keys().next().value;
-        if (oldestKey != null) {
-          const oldestUrl = privateBlobUrls.get(oldestKey);
-          privateBlobUrls.delete(oldestKey);
-          if (oldestUrl?.startsWith('blob:')) URL.revokeObjectURL(oldestUrl);
-        }
+      if (!dataUrl.startsWith('data:image/')) return null;
+      privateDataUrls.set(url, dataUrl);
+      if (privateDataUrls.size > MAX_PRIVATE_IMAGES) {
+        const oldestKey = privateDataUrls.keys().next().value;
+        if (oldestKey != null) privateDataUrls.delete(oldestKey);
       }
-      return blobUrl;
+      return dataUrl;
     })
     .catch(() => null)
     .finally(() => privateInFlight.delete(url));
@@ -55,7 +41,7 @@ function loadPrivateImage(url: string): Promise<string | null> {
 
 /**
  * Replaces private/internal GitHub repo `<img src="https://github.com/o/r/blob/...">` URLs with authenticated
- * `blob:` URLs fetched via Rust's `github_image` command so private-repo screenshots and recordings display in WKWebView.
+ * `data:image/...` URLs fetched via Rust's `github_image` command so private-repo screenshots and recordings display in WKWebView.
  */
 export function hydratePrivateImages(root: Element): void {
   const images = [...root.querySelectorAll<HTMLImageElement>('img')];
@@ -63,17 +49,37 @@ export function hydratePrivateImages(root: Element): void {
     const original = image.dataset.originalSrc ?? image.getAttribute('src') ?? '';
     if (!isGitHubRepoImageUrl(original)) continue;
     image.dataset.originalSrc = original;
-    const cached = privateBlobUrls.get(original);
+    const cached = privateDataUrls.get(original);
     if (cached != null) {
       if (image.src !== cached) image.src = cached;
       continue;
     }
     if (image.dataset.privateLoading === '1') continue;
     image.dataset.privateLoading = '1';
-    void loadPrivateImage(original).then((blobUrl) => {
+    // Clear the unauthenticated URL so WKWebView doesn't flash a broken image icon while Rust fetches it.
+    image.removeAttribute('src');
+    void loadPrivateImage(original).then((dataUrl) => {
       delete image.dataset.privateLoading;
-      if (blobUrl != null && image.isConnected && image.dataset.originalSrc === original) {
-        image.src = blobUrl;
+      if (!image.isConnected || image.dataset.originalSrc !== original) return;
+      image.src = dataUrl ?? original;
+    });
+  }
+  const sources = [...root.querySelectorAll<HTMLSourceElement>('picture > source[srcset]')];
+  for (const source of sources) {
+    const original = source.dataset.originalSrcset ?? source.getAttribute('srcset') ?? '';
+    if (!isGitHubRepoImageUrl(original)) continue;
+    source.dataset.originalSrcset = original;
+    const cached = privateDataUrls.get(original);
+    if (cached != null) {
+      source.srcset = cached;
+      continue;
+    }
+    if (source.dataset.privateLoading === '1') continue;
+    source.dataset.privateLoading = '1';
+    void loadPrivateImage(original).then((dataUrl) => {
+      delete source.dataset.privateLoading;
+      if (dataUrl != null && source.isConnected && source.dataset.originalSrcset === original) {
+        source.srcset = dataUrl;
       }
     });
   }
