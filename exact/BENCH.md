@@ -246,3 +246,33 @@ Honest gaps in the Android run:
   this environment; the shell is what most users would call "the app's"
   startup).
 - Real GitHub network behavior; both harnesses are offline by design.
+
+## Mobile app
+
+Measured on the daily-driver mobile build (`dev.experiment.exactreview`, universal `arm64-v8a,x86_64` APK packaged with `assembleRelease` / R8 minification) running on the headless `bench36` Android emulator (`pixel_6`, Android API 36, `x86_64`, 4 vCPU, 3 GB RAM, `-gpu swiftshader_indirect`, no hardware GPU).
+
+### Method
+
+- **Cold start**: `adb shell am force-stop dev.experiment.exactreview` followed by `adb shell am start -W -n dev.experiment.exactreview/dev.exact.app.MainActivity`, 5 iterations, reporting `TotalTime` median.
+- **Memory**: `adb shell dumpsys meminfo dev.experiment.exactreview` (`TOTAL PSS KB`) after cold start and after opening the 2k+ line diff fixture PR (`#40002`).
+- **Scroll jank (inbox & 2k+ line diff)**: `adb shell dumpsys gfxinfo dev.experiment.exactreview reset`, 20 consecutive fling swipes (`adb shell input swipe 540 1500 540 500 150`, 150 ms pause between swipes), then reading `dumpsys gfxinfo` total frames, janky frame %, and frame duration percentiles (p50/p90/p95/p99).
+- **Tap-to-response latency (open PR & approve)**: locate target via `uiautomator dump`, reset `dumpsys gfxinfo`, inject `adb shell input tap`, and read `dumpsys gfxinfo` p50/p90/p95 frame durations for the resulting render burst.
+
+### Results
+
+| scenario | metric | result | notes |
+|---|---|---|---|
+| Cold start to interactive inbox | `am start -W TotalTime` (5 runs) | **1,262 ms** median | runs: 1186, 1261, 1262, 1363, 1373 ms (< 1.5 s target) |
+| Memory (post cold start) | `dumpsys meminfo TOTAL PSS` | **41.4 MB** (41,424 KB) | 400-PR virtualized inbox loaded |
+| Inbox list scroll (20 flings) | `dumpsys gfxinfo` | 397 frames, **29.22% janky**, p50 38 ms / p95 53 ms | CPU-bound under `swiftshader_indirect` software GL |
+| Open 2k+ diff PR (`#40002`) | tap-to-response (`gfxinfo`) | **p50 48 ms** / p95 250 ms | 6 frames; p95 includes initial 2k+ patch parse |
+| 2k+ line diff scroll (`#40002`, 20 flings) | `dumpsys gfxinfo` | 392 frames, **23.98% janky**, p50 34 ms / p95 53 ms / p99 57 ms | chunked 64-line rows, large generated file (`+805/-200`) stays collapsed |
+| Memory (after 2k+ diff PR) | `dumpsys meminfo TOTAL PSS` | **82.2 MB** (82,204 KB) | RSS 219.6 MB, 0 KB swap |
+| Approve action (open sheet) | tap-to-response (`gfxinfo`) | **p50 16 ms** / p95 32 ms | 3 frames (< 150 ms target) |
+| Approve action (submit) | tap-to-response (`gfxinfo`) | **p50 32 ms** / p95 32 ms | 2 frames (< 150 ms target) |
+
+### Caveats
+
+- Because the VM has no GPU, the emulator runs under `-gpu swiftshader_indirect` (CPU software rasterization), which caps sustained full-screen scroll frame pacing near ~30 fps (34–38 ms median frame time) and inflates `Janky frames %` above the 16.6 ms 60 Hz budget. On a physical arm64 phone with hardware GPU, Exact's Skia/Vello canvas renders these frames in hardware without software raster overhead.
+- Virtualization (inbox list + chunked 64-line diff rows + lazy expansion for files ≥1,500 lines) keeps memory bounded (41 MB → 82 MB) and tap latency low (16–48 ms p50).
+
