@@ -132,6 +132,22 @@ describe('GET /oauth/callback', () => {
     expect(res.headers.get('Location')).toBe('prreview://oauth?token=gho_fake_token_123&state=state_1234567890');
   });
 
+  test('takes the PKCE verifier from the state suffix when no code_verifier param is present', async () => {
+    let sent: Record<string, string> = {};
+    const handler = createHandler((async (_input: string | URL | Request, init?: RequestInit) => {
+      sent = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ access_token: 'gho_fake' }), { status: 200 });
+    }) as typeof fetch);
+    const state = 'nonce1234567890.verifierABCdef_-123';
+    const res = await handler.fetch(
+      new Request(`https://exact-hello-apk.sunwrobert.workers.dev/oauth/callback?code=c0de&state=${state}`),
+      baseEnv(),
+    );
+    expect(sent.code_verifier).toBe('verifierABCdef_-123');
+    expect(sent.code).toBe('c0de');
+    expect(res.headers.get('Location')).toBe(`prreview://oauth?token=gho_fake&state=${state}`);
+  });
+
   test('rejects missing or invalid state without calling GitHub', async () => {
     let called = false;
     const handler = createHandler((async () => {

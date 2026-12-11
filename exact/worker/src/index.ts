@@ -48,7 +48,10 @@ async function handleOAuthCallback(request: Request, env: Env, fetchImpl: typeof
   const oauthError = url.searchParams.get('error');
   const oauthErrorDesc = url.searchParams.get('error_description') ?? '';
   const code = url.searchParams.get('code') ?? '';
-  const codeVerifier = url.searchParams.get('code_verifier') ?? '';
+  // GitHub returns only `code` and `state` to the callback, so the app carries
+  // the PKCE verifier as the state's suffix: `<nonce>.<verifier>`.
+  const dot = state.indexOf('.');
+  const codeVerifier = url.searchParams.get('code_verifier') ?? (dot > 0 ? state.slice(dot + 1) : '');
 
   if (!STATE_PATTERN.test(state)) {
     return appRedirect({ error: 'invalid_state', error_description: 'Missing or invalid OAuth state parameter' });
