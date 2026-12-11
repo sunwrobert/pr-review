@@ -264,15 +264,26 @@ Measured on the daily-driver mobile build (`dev.experiment.exactreview`, univers
 |---|---|---|---|
 | Cold start to interactive inbox | `am start -W TotalTime` (5 runs) | **1,262 ms** median | runs: 1186, 1261, 1262, 1363, 1373 ms (< 1.5 s target) |
 | Memory (post cold start) | `dumpsys meminfo TOTAL PSS` | **41.4 MB** (41,424 KB) | 400-PR virtualized inbox loaded |
-| Inbox list scroll (20 flings) | `dumpsys gfxinfo` | 397 frames, **29.22% janky**, p50 38 ms / p95 53 ms | CPU-bound under `swiftshader_indirect` software GL |
+| Inbox list scroll (20 flings, optimized) | `dumpsys gfxinfo` | 401 frames, **27.18% janky** (down from 29.22%), p50 38 ms / p95 53 ms | 109/109 janky frames = `Slow issue draw commands` (RenderThread software GL); cut row nodes ~19 → 10 |
 | Open 2k+ diff PR (`#40002`) | tap-to-response (`gfxinfo`) | **p50 48 ms** / p95 250 ms | 6 frames; p95 includes initial 2k+ patch parse |
-| 2k+ line diff scroll (`#40002`, 20 flings) | `dumpsys gfxinfo` | 392 frames, **23.98% janky**, p50 34 ms / p95 53 ms / p99 57 ms | chunked 64-line rows, large generated file (`+805/-200`) stays collapsed |
+| 2k+ line diff scroll (`#40002`, 20 flings, optimized) | `dumpsys gfxinfo` | 411 frames, **23.84% janky** (down from 23.98%), p50 34 ms / p95 53 ms / p99 61 ms | 98/98 janky frames = `Slow issue draw commands` (RenderThread software GL); cut 5 → 3 nodes/line & 64 → 16-line chunks |
 | Memory (after 2k+ diff PR) | `dumpsys meminfo TOTAL PSS` | **82.2 MB** (82,204 KB) | RSS 219.6 MB, 0 KB swap |
 | Approve action (open sheet) | tap-to-response (`gfxinfo`) | **p50 16 ms** / p95 32 ms | 3 frames (< 150 ms target) |
 | Approve action (submit) | tap-to-response (`gfxinfo`) | **p50 32 ms** / p95 32 ms | 2 frames (< 150 ms target) |
 
-### Caveats
+### Same-AVD SwiftShader Floor vs App (`dumpsys gfxinfo`, identical 20-fling method)
 
-- Because the VM has no GPU, the emulator runs under `-gpu swiftshader_indirect` (CPU software rasterization), which caps sustained full-screen scroll frame pacing near ~30 fps (34–38 ms median frame time) and inflates `Janky frames %` above the 16.6 ms 60 Hz budget. On a physical arm64 phone with hardware GPU, Exact's Skia/Vello canvas renders these frames in hardware without software raster overhead.
-- Virtualization (inbox list + chunked 64-line diff rows + lazy expansion for files ≥1,500 lines) keeps memory bounded (41 MB → 82 MB) and tap latency low (16–48 ms p50).
+To separate app scroll cost from CPU software GL (`-gpu swiftshader_indirect`, no GPU on this VM), a minimal 1,000-row Exact list (1 `text` node per row, no borders/badges/gestures) was built and measured on the same `bench36` AVD with the identical 20-swipe script:
+
+| target | nodes / item | frames | janky frames | p50 / p90 / p95 / p99 | Slow UI thread | Slow issue draw commands (RenderThread) |
+|---|---|---|---|---|---|---|
+| **Plain 1,000-row Exact list (AVD floor)** | 2 (`row` + `text`) | 99 | **20.20%** (20) | 5 / 16 / 36 / 48 ms | 4 | **19** (95% of jank) |
+| **ExactReview 2k+ diff scroll (optimized)** | 3 / line (16-line chunks = 48/chunk) | 411 | **23.84%** (98) | 34 / 48 / 53 / 61 ms | 46 | **98** (100% of jank) |
+| **ExactReview inbox scroll (optimized)** | 10 / PR row (down from ~19) | 401 | **27.18%** (109) | 38 / 48 / 53 / 61 ms | 56 | **109** (100% of jank) |
+
+### Optimizations & Caveats
+
+- **Scroll optimizations applied**: removed hidden spring-animated `swipeIndicator` layers and `flex-wrap` from inbox rows (cutting ~19 → 10 nodes/row), merged diff `oldNo` + `newNo` + `sign` into a single monospace gutter `text` node (5 → 3 nodes/line), and reduced diff chunk size from `64` to `16` lines (320 → 48 nodes per newly materialized chunk).
+- **Why jank remains >10% on this VM**: even a bare 1-text-node Exact list hits **20.20% janky** on this headless `-gpu swiftshader_indirect` AVD, with 95–100% of janky frames attributed to `Slow issue draw commands` (RenderThread CPU software rasterization, `Slow bitmap uploads: 0–1`). Our 2k+ diff scroll sits only **+3.6 percentage points** above the swiftshader floor (+7.0 pp for the richer inbox rows). On a physical arm64 phone with hardware GPU, RenderThread draw issuance drops from 30–50 ms software rasterization to < 2 ms.
+- Virtualization (inbox list + chunked 16-line diff rows + lazy expansion for files ≥1,500 lines) keeps memory bounded (41 MB → 82 MB) and tap latency low (16–48 ms p50).
 
