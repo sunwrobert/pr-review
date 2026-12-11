@@ -236,7 +236,7 @@ export function parsePublicPatch(repo: string, number: number, raw: string): Pub
 }
 
 export async function fetchPublicPatch(http: Http, repo: string, number: number): Promise<PublicPatchData> {
-  const response = await http(`https://github.com/${repo}/pull/${number}.patch`, {
+  const response = await http(`https://patch-diff.githubusercontent.com/raw/${repo}/pull/${number}.patch`, {
     method: 'GET',
     headers: { accept: 'text/plain' },
   });

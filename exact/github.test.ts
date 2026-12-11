@@ -225,7 +225,7 @@ describe('Rate-limit error message and public PR .patch fallback', () => {
           headers: { 'x-ratelimit-remaining': '0' },
         });
       }
-      if (url === 'https://github.com/expo/exact/pull/4103.patch') {
+      if (url === 'https://patch-diff.githubusercontent.com/raw/expo/exact/pull/4103.patch') {
         return new Response(SAMPLE_PATCH, { status: 200, headers: { 'content-type': 'text/plain' } });
       }
       throw new Error(`unexpected url ${url}`);

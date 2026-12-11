@@ -34,6 +34,7 @@ declare function openAuthSession(url: string, options: { callback: string; state
 export const grants = [
   'net.fetch https://api.github.com',
   'net.fetch https://github.com',
+  'net.fetch https://patch-diff.githubusercontent.com',
   'net.fetch https://exact-hello-apk.sunwrobert.workers.dev',
   'auth.session https://github.com',
   'auth.callback prreview://oauth',
