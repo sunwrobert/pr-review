@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { answer, resolvePrefs, type StoredPrefs } from './app.ts';
+import { answer, clientIdConfigured, resolvePrefs, type StoredPrefs } from './app.ts';
 
 function memoryStore(token = '') {
   const data = new Map<string, string>();
@@ -72,7 +72,7 @@ describe('live inbox and sign-in', () => {
     const settings = await answer('loadSettings', [], memoryStore(), memoryStorage(), undefined);
     expect(settings.mode).toBe('live');
     expect(settings.signedIn).toBe(false);
-    expect(settings.clientIdConfigured).toBe(false);
+    expect(settings.clientIdConfigured).toBe(true);
     expect(settings.fixturesEnabled).toBe(false);
     const pulls = await answer('loadPulls', [], memoryStore(), memoryStorage(), undefined);
     expect(pulls.mode).toBe('live');
@@ -112,9 +112,25 @@ describe('live inbox and sign-in', () => {
     expect(pulls.state).toBe('empty');
   });
 
-  test('placeholder client id refuses sign-in instead of starting OAuth', async () => {
-    const res = await answer('signInGitHub', [], memoryStore(), memoryStorage(), undefined);
-    expect(res).toEqual({ ok: false, error: "Sign in with GitHub isn't set up yet", url: '' });
+  test('empty or placeholder client id refuses sign-in instead of starting OAuth', async () => {
+    expect(clientIdConfigured('Ov23lichsh7Mv1B6m8aa')).toBe(true);
+    expect(clientIdConfigured('')).toBe(false);
+    expect(clientIdConfigured('Ov23liPLACEHOLDER')).toBe(false);
+
+    const prev = process.env.PR_REVIEW_GITHUB_CLIENT_ID;
+    try {
+      for (const [i, unconfigured] of ['', 'Ov23liPLACEHOLDER'].entries()) {
+        process.env.PR_REVIEW_GITHUB_CLIENT_ID = unconfigured;
+        const mod = (await import(`./app.ts?unconfigured=${i}`)) as typeof import('./app.ts');
+        const settings = await mod.answer('loadSettings', [], memoryStore(), memoryStorage(), undefined);
+        expect(settings.clientIdConfigured).toBe(false);
+        const res = await mod.answer('signInGitHub', [], memoryStore(), memoryStorage(), undefined);
+        expect(res).toEqual({ ok: false, error: "Sign in with GitHub isn't set up yet", url: '' });
+      }
+    } finally {
+      if (prev === undefined) delete process.env.PR_REVIEW_GITHUB_CLIENT_ID;
+      else process.env.PR_REVIEW_GITHUB_CLIENT_ID = prev;
+    }
   });
 
   test('sign out clears the secure token and does not write it to settings', async () => {

@@ -43,7 +43,7 @@ export const grants = [
   'fs.write app:/data/settings.json',
 ].join('\n');
 
-const GITHUB_CLIENT_ID = import.meta.env.PR_REVIEW_GITHUB_CLIENT_ID ?? 'Ov23liPLACEHOLDER';
+const GITHUB_CLIENT_ID = import.meta.env.PR_REVIEW_GITHUB_CLIENT_ID ?? 'Ov23lichsh7Mv1B6m8aa';
 const PR_REVIEW_FIXTURES = import.meta.env.PR_REVIEW_FIXTURES ?? '';
 const PLACEHOLDER_CLIENT_ID = 'Ov23liPLACEHOLDER';
 const FIXTURES_FLAG = PR_REVIEW_FIXTURES === '1';
@@ -53,8 +53,9 @@ const SETTINGS_FILE = 'app:/data/settings.json';
 const FIXTURE_NOW_MS = Date.parse('2026-09-26T12:00:00Z');
 const FIXTURE_COUNT = 400;
 
-function clientIdConfigured(): boolean {
-  return GITHUB_CLIENT_ID !== '' && GITHUB_CLIENT_ID !== PLACEHOLDER_CLIENT_ID;
+export function clientIdConfigured(id = GITHUB_CLIENT_ID): boolean {
+  const trimmed = id.trim();
+  return trimmed !== '' && trimmed !== PLACEHOLDER_CLIENT_ID;
 }
 
 type PullRow = Result<'loadPulls'>['pulls'][number];

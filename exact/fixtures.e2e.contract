@@ -125,11 +125,11 @@ test "2k+ line diff and huge diff keep large files collapsed and expand on tap"
   expect text "diff-stat-files" == "149 files"
   expect tree has "diffrow-f0"
 
-test "debug settings expose sample-data states, theme palettes, and disabled GitHub sign-in"
+test "debug settings expose sample-data states, theme palettes, and GitHub sign-in"
   tap "open-settings"
   expect tree has "settings-sheet"
   expect tree has "oauth-signin"
-  expect disabled "oauth-signin"
+  expect enabled "oauth-signin"
   tap "palette-github"
   clock data
   tap "fixture-loading"
