@@ -100,9 +100,11 @@ test "swipe right approves a PR row and swipe left dequeues it"
   clock settle
   clock data
   expect text "rev-40003" == "✓"
+  expect text "toast-text" == "Approved #40003"
   tap "row-40004" drag -100 0 from 300 30 over 200
   clock settle
   clock data
+  expect text "toast-text" == "Dequeued #40004"
   expect tree missing "row-40004"
 
 test "2k+ line diff and huge diff keep large files collapsed and expand on tap"
