@@ -2,8 +2,6 @@
 // A fresh install is live and signed out. Sample-data coverage is
 // fixtures.e2e.contract, run with PR_REVIEW_FIXTURES=1.
 
-size 390x844
-
 test "fresh install shows Connect GitHub instead of sample pull requests"
   expect text "home-title" == "PR Review"
   expect text "mode-pill" == "Live"

@@ -2,8 +2,6 @@
 // is live. Run with the debug/bench flag baked in:
 //   PR_REVIEW_FIXTURES=1 bun exact.mjs test fixtures.e2e.contract --size 390x844
 
-size 390x844
-
 test "inbox shows Review requests and My open PRs tabs with counts and filters"
   expect text "home-title" == "PR Review"
   expect text "count-review" == "357"
