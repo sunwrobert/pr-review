@@ -1,0 +1,67 @@
+forma exactreview
+
+axes
+  palette = default | github | tokyo-night  under scheme=dark
+
+theme
+  AccentColor = light-dark(#5e6ad2, #5e6ad2)
+
+  bg = light-dark(#ffffff, #0f1011)
+    when palette=github: light-dark(#ffffff, #0d1117)
+    when palette=tokyo-night: light-dark(#ffffff, #1a1b26)
+  bg.elev = light-dark(#fafafa, #141516)
+    when palette=github: light-dark(#fafafa, #010409)
+    when palette=tokyo-night: light-dark(#fafafa, #16161e)
+  bg.hover = light-dark(#f3f3f5, #1c1d1f)
+    when palette=github: light-dark(#f3f3f5, #161b22)
+    when palette=tokyo-night: light-dark(#f3f3f5, #232433)
+  bg.active = light-dark(#ececef, #232427)
+    when palette=github: light-dark(#ececef, #21262d)
+    when palette=tokyo-night: light-dark(#ececef, #2f3146)
+
+  border = light-dark(#e3e3e6, #23252a)
+    when palette=github: light-dark(#e3e3e6, #30363d)
+    when palette=tokyo-night: light-dark(#e3e3e6, #292e42)
+  border.soft = light-dark(#eeeef0, #1b1c1f)
+    when palette=github: light-dark(#eeeef0, #21262d)
+    when palette=tokyo-night: light-dark(#eeeef0, #1f2030)
+
+  text.primary = light-dark(#16171a, #f7f8f8)  pair=bg
+    when palette=github: light-dark(#16171a, #f0f6fc)
+    when palette=tokyo-night: light-dark(#16171a, #c0caf5)
+  text.secondary = light-dark(#33363d, #d0d6e0)  pair=bg
+    when palette=github: light-dark(#33363d, #c9d1d9)
+    when palette=tokyo-night: light-dark(#33363d, #a9b1d6)
+  text.muted = light-dark(#5c6066, #8a8f98)  pair=bg
+    when palette=github: light-dark(#5c6066, #8b949e)
+    when palette=tokyo-night: light-dark(#5c6066, #878cab)
+  text.subtle = light-dark(#6b6f76, #8a8f98)  pair=bg
+    when palette=github: light-dark(#6b6f76, #8b949e)
+    when palette=tokyo-night: light-dark(#6b6f76, #878cab)
+
+  accent = light-dark(#5e6ad2, #5e6ad2)
+    when palette=github: light-dark(#5e6ad2, #2f81f7)
+    when palette=tokyo-night: light-dark(#5e6ad2, #5e6ad2)
+  accent.hover = light-dark(#4e5ac2, #6e79d6)
+  accent.fg = #ffffff  scheme=fixed
+  accent.soft = light-dark(#5e6ad21c, #5e6ad22e)
+
+  ok = light-dark(#1d7f50, #4cb782)  pair=bg
+  bad = light-dark(#c62828, #eb5757)  pair=bg
+  wait = light-dark(#8a6200, #f2c94c)  pair=bg
+  add = light-dark(#1d7f50, #4cb782)  pair=bg
+  del = light-dark(#c62828, #eb5757)  pair=bg
+
+  diff.bg = light-dark(#ffffff, #111214)
+    when palette=github: light-dark(#ffffff, #0d1117)
+    when palette=tokyo-night: light-dark(#ffffff, #1a1b26)
+  diff.add.bg = light-dark(#26a2691e, #4cb78224)
+  diff.del.bg = light-dark(#d938381e, #eb575724)
+  diff.hunk.bg = light-dark(#5e6ad216, #5e6ad226)
+  diff.hunk.fg = light-dark(#4652b8, #8f98e8)  pair=diff.bg
+  diff.gutter = light-dark(#5c6066, #8a8f98)  pair=diff.bg
+  diff.inline.bg = light-dark(#f6f7fb, #171923)
+
+  swipe.approve = #1d7f50  scheme=fixed
+  swipe.dequeue = #5e6ad2  scheme=fixed
+  skeleton = light-dark(#ececef, #1c1d1f)
