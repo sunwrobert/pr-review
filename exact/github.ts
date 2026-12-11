@@ -186,8 +186,6 @@ export function parsePublicPatch(repo: string, number: number, raw: string): Pub
   const sha = /^From ([0-9a-f]{7,40})\b/m.exec(header)?.[1] ?? '';
   const fromLine = /^From:\s*(.+)$/m.exec(header)?.[1]?.trim() ?? 'unknown';
   const author = fromLine.replace(/\s*<[^>]*>\s*$/, '').trim() || 'unknown';
-  const dateLine = /^Date:\s*(.+)$/m.exec(header)?.[1]?.trim() ?? '';
-  const updatedAt = dateLine ? new Date(dateLine).toISOString() : new Date().toISOString();
 
   // Subject may fold across multiple lines starting with whitespace.
   const subjMatch = /^Subject:\s*([\s\S]*?)(?:\n\n|\n---)/m.exec(header);
@@ -214,17 +212,19 @@ export function parsePublicPatch(repo: string, number: number, raw: string): Pub
   return {
     detail: {
       pull: {
+        node_id: '',
         number,
         title: title || `Pull request #${number}`,
         body,
         html_url: `https://github.com/${repo}/pull/${number}`,
+        state: 'open',
         draft: false,
+        merged: false,
         user: { login: author },
-        updated_at: updatedAt,
         additions,
         deletions,
         changed_files: changedFiles,
-        head: { ref: sha ? sha.slice(0, 7) : 'head', sha },
+        head: { ref: sha ? sha.slice(0, 7) : 'head', sha, label: `${repo.split('/')[0]}:${sha ? sha.slice(0, 7) : 'head'}` },
         base: { ref: 'main' },
         requested_reviewers: [],
       },

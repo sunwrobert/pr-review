@@ -22,7 +22,7 @@ const MAX_FILES = 3000; // GitHub's own files API serves at most 3000
 const INLINE_FILE_ROWS = 1500; // at/under this many lines a file's rows ship with the summary
 const INLINE_TOTAL_ROWS = 12000; // past this, later small files turn lazy too
 const MAX_FILE_ROWS = 20000; // one file never contributes more; the rest is truncated
-export const CHUNK_LINES = 64; // content lines per rendered list row
+export const CHUNK_LINES = 16; // content lines per rendered list row
 
 interface ParsedLine { kind: 'add' | 'del' | 'context' | 'hunk' | 'meta'; text: string; oldNo: number; newNo: number }
 

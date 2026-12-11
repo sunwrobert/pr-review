@@ -675,46 +675,28 @@ component App
                   button press=reloadQueue buttonStyle="bordered" testId="empty-refresh" min-height=44 padding="8px 14px"
                     text "Refresh"
             else
-              list id="pr-list" appearance="none" virtualized=true estimated-item-height=78 refresh=reloadQueue refreshing=pending(pulls) flex=1 min-height=0 testId="list"
+              list id="pr-list" appearance="none" virtualized=true estimated-item-height=72 refresh=reloadQueue refreshing=pending(pulls) flex=1 min-height=0 testId="list"
                 for p in shown key=p.id
-                  box position="relative" press=openPr(p.id) swiperight=swipeApprove(p.id, p.number) swipeleft=swipeDequeue(p.id, p.number) contextmenu=enterBulk(p.id) touch-action="pan-y" user-select="none" transition="translate -exact-spring(300, 30, 1)" border-bottom="1px solid border.soft" testId=`row-${p.number}`
-                    row swipeIndicator=true position="absolute" left=8 top=20 padding="4px 8px" border-radius=6 background-color="swipe.approve" opacity=0 scale=0.6 transition="opacity -exact-spring(300, 30, 1), scale -exact-spring(300, 30, 1)" aria-hidden=true
-                      text "Approve" font-size="0.72rem" font-weight=600 color="accent.fg"
+                  box position="relative" press=openPr(p.id) swiperight=swipeApprove(p.id, p.number) swipeleft=swipeDequeue(p.id, p.number) contextmenu=enterBulk(p.id) touch-action="pan-y" user-select="none" border-bottom="1px solid border.soft" testId=`row-${p.number}`
                     row align-items="flex-start" gap=10 padding="11px 14px" background-color=(checkedIds.includes(p.id) ? "accent.soft" : selId == p.id ? "bg.hover" : "bg") aria-selected=(selId == p.id) testId=`tap-${p.number}`
                       if bulkMode
                         row width="1.4rem" height="1.4rem" align-items="center" justify-content="center" border-radius=5 border="1px solid border" background-color=(checkedIds.includes(p.id) ? "accent" : "bg.elev") testId=`check-${p.number}`
                           text (checkedIds.includes(p.id) ? "✓" : "") font-size="0.75rem" color="accent.fg"
                       else
-                        column padding="4px 0 0" align-items="center" width="0.9rem"
-                          if p.checkState == "SUCCESS"
-                            text "●" color="ok" font-size="0.62rem"
-                          else if p.checkState == "FAILURE" or p.checkState == "ERROR"
-                            text "●" color="bad" font-size="0.62rem"
-                          else if p.checkState == "PENDING" or p.checkState == "EXPECTED"
-                            text "●" color="wait" font-size="0.62rem"
-                          else
-                            text "○" color="text.muted" font-size="0.62rem"
+                        text (p.checkState == "SUCCESS" or p.checkState == "FAILURE" or p.checkState == "ERROR" or p.checkState == "PENDING" or p.checkState == "EXPECTED" ? "●" : "○") width="0.9rem" padding="4px 0 0" font-size="0.62rem" color=(p.checkState == "SUCCESS" ? "ok" : (p.checkState == "FAILURE" or p.checkState == "ERROR") ? "bad" : (p.checkState == "PENDING" or p.checkState == "EXPECTED") ? "wait" : "text.muted")
                       column flex=1 min-width=0 gap=4
                         row align-items="baseline" gap=6
                           text `#${p.number}` font-size="0.74rem" font-family="ui-monospace" color="text.muted" font-variant-numeric="tabular-nums"
                           text p.title font-size="0.86rem" font-weight=500 line-height="1.25rem" line-clamp=2 flex=1 min-width=0 color="text.primary" testId=`title-${p.number}`
-                        row align-items="center" gap=8 flex-wrap="wrap"
-                          text p.repo font-size="0.73rem" color="text.secondary"
-                          text p.author font-size="0.73rem" color="text.muted"
+                        row align-items="center" gap=8
+                          text `${p.repo} · ${p.author} · ${p.updatedLabel}` font-size="0.73rem" color="text.secondary" line-clamp=1 flex=1 min-width=0
                           text `+${p.additions}` font-size="0.73rem" font-family="ui-monospace" color="add" font-variant-numeric="tabular-nums"
                           text `−${p.deletions}` font-size="0.73rem" font-family="ui-monospace" color="del" font-variant-numeric="tabular-nums"
-                          text p.updatedLabel font-size="0.72rem" color="text.muted" font-variant-numeric="tabular-nums"
                           if p.draft
                             text "Draft" font-size="0.68rem" color="text.muted" background-color="bg.active" padding="1px 5px" border-radius=4
                           if p.queued
                             text "Queued" font-size="0.68rem" color="diff.hunk.fg" background-color="accent.soft" padding="1px 5px" border-radius=4
-                      column align-items="flex-end" justify-content="center" padding="2px 0 0"
-                        if p.review == "APPROVED"
-                          text "✓" color="ok" font-size="0.88rem" font-weight=700 testId=`rev-${p.number}`
-                        else if p.review == "CHANGES_REQUESTED"
-                          text "✗" color="bad" font-size="0.88rem" font-weight=700 testId=`rev-${p.number}`
-                        else
-                          text "·" color="text.muted" font-size="0.88rem" testId=`rev-${p.number}`
+                      text (p.review == "APPROVED" ? "✓" : p.review == "CHANGES_REQUESTED" ? "✗" : "·") padding="2px 0 0" color=(p.review == "APPROVED" ? "ok" : p.review == "CHANGES_REQUESTED" ? "bad" : "text.muted") font-size="0.88rem" font-weight=700 testId=`rev-${p.number}`
 
             // Sticky bottom bulk action bar (mirrors desktop bulk bar)
             if bulkMode
@@ -873,7 +855,7 @@ component App
                   button press=collapseAll(false) testId="expand-all" min-height=34 padding="4px 8px" border-radius=6 background-color="bg.hover"
                     text "Expand" font-size="0.72rem" color="text.secondary"
 
-                list id="diff-list" appearance="none" virtualized=true estimated-item-height=1152 flex=1 min-height=0 background-color="diff.bg" testId="diff"
+                list id="diff-list" appearance="none" virtualized=true estimated-item-height=384 flex=1 min-height=0 background-color="diff.bg" testId="diff"
                   row padding="6px 12px" gap=10 align-items="center" background-color="bg.elev" border-bottom="1px solid border.soft"
                     text plural(diff.fileCount, "file", "files") font-size="0.72rem" color="text.muted" font-variant-numeric="tabular-nums" testId="diff-stat-files"
                     text plural(diff.totalLines, "line", "lines") font-size="0.72rem" color="text.muted" font-variant-numeric="tabular-nums" testId="diff-stat-lines"
@@ -909,9 +891,7 @@ component App
                               if line.kind == "hunk" or line.kind == "meta"
                                 text line.text font-family="ui-monospace" font-size="0.73rem" line-height="1.1rem" line-clamp=1 flex=1 padding="2px 10px" white-space="nowrap" color=(line.kind == "hunk" ? "diff.hunk.fg" : "diff.gutter")
                               else
-                                text (line.oldNo == 0 ? "" : `${line.oldNo}`) width="2rem" text-align="right" font-family="ui-monospace" font-size="0.7rem" line-height="1.1rem" color="diff.gutter" font-variant-numeric="tabular-nums" padding="1px 2px"
-                                text (line.newNo == 0 ? "" : `${line.newNo}`) width="2rem" text-align="right" font-family="ui-monospace" font-size="0.7rem" line-height="1.1rem" color="diff.gutter" font-variant-numeric="tabular-nums" padding="1px 2px"
-                                text (line.kind == "add" ? "+" : line.kind == "del" ? "−" : " ") width="0.75rem" font-family="ui-monospace" font-size="0.74rem" line-height="1.1rem" color=(line.kind == "add" ? "add" : line.kind == "del" ? "del" : "diff.gutter") padding="1px 0"
+                                text `${line.oldNo == 0 ? "   " : line.oldNo.toString()} ${line.newNo == 0 ? "   " : line.newNo.toString()} ${line.kind == "add" ? "+" : line.kind == "del" ? "−" : " "}` width="4.8rem" text-align="right" font-family="ui-monospace" font-size="0.7rem" line-height="1.1rem" color=(line.kind == "add" ? "add" : line.kind == "del" ? "del" : "diff.gutter") font-variant-numeric="tabular-nums" padding="1px 6px 1px 2px" white-space="pre"
                                 text (line.text == "" ? " " : line.text) font-family="ui-monospace" font-size="0.74rem" line-height="1.1rem" line-clamp=(wrapLines ? 0 : 1) flex=1 min-width=0 padding="1px 6px 1px 0" white-space=(wrapLines ? "pre-wrap" : "nowrap") color=(line.kind == "add" ? "add" : line.kind == "del" ? "del" : "text.primary")
 
             // Sticky bottom one-thumb Review Action Bar
