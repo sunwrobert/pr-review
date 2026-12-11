@@ -3,8 +3,6 @@
 // submit review + success banner, long-press multi-select + bulk confirm,
 // swipe actions, 2k+ and huge diffs, loading/empty/error states, and OAuth/settings.
 
-size 390x844
-
 test "inbox shows Review requests and My open PRs tabs with counts and filters"
   expect text "home-title" == "PR Review"
   expect text "count-review" == "357"
@@ -118,9 +116,11 @@ test "2k+ line diff and huge diff keep large files collapsed and expand on tap"
   expect tree missing "diffrow-f4.c0"
   tap "detail-back"
   type "filter" "40010"
+  clock settle
   tap "tap-40010"
-  clock data
+  clock settle
   tap "pr-tab-diff"
+  clock settle
   expect text "diff-stat-files" == "149 files"
   expect tree has "diffrow-f0"
 
