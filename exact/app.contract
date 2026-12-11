@@ -618,7 +618,7 @@ component App
                 input id="filter" type="search" value=query input=search focus=typeStarted blur=typeEnded placeholder="Filter title, repo, author, #…" aria-label="Filter pull requests" testId="filter" flex=1 min-height=38
               row gap=6 align-items="center"
                 button press=setStatusFilter("all") testId="chip-all" padding="4px 10px" border-radius=6 background-color=(statusFilter == "all" ? "accent.soft" : "bg.hover")
-                  text "All" font-size="0.74rem" color=(statusFilter == "all" ? "accent" : "text.muted")
+                  text "All" font-size="0.74rem" color=(statusFilter == "all" ? "diff.hunk.fg" : "text.muted")
                 button press=setStatusFilter("ready") testId="chip-ready" padding="4px 10px" border-radius=6 background-color=(statusFilter == "ready" ? "accent.soft" : "bg.hover")
                   text "Ready" font-size="0.74rem" color=(statusFilter == "ready" ? "ok" : "text.muted")
                 button press=setStatusFilter("failing") testId="chip-failing" padding="4px 10px" border-radius=6 background-color=(statusFilter == "failing" ? "accent.soft" : "bg.hover")
@@ -627,10 +627,10 @@ component App
                 text `${shown.length} of ${tabPulls.length}` role="status" font-size="0.72rem" color="text.muted" font-variant-numeric="tabular-nums" testId="counts"
 
             // Body states: error / loading / signed-out / empty / virtualized list
-            if failed(pulls)
+            if failed(pulls) or pulls.state == "error"
               column flex=1 align-items="center" justify-content="center" gap=12 padding=24 testId="error-state"
                 text "Could not load pull requests" font-weight=600 font-size="1rem" color="bad" testId="load-error"
-                text "Check your network connection or sign in with GitHub again." font-size="0.82rem" color="text.muted" text-align="center"
+                text (pulls.note != "" ? pulls.note : "Check your network connection or sign in with GitHub again.") font-size="0.82rem" color="text.muted" text-align="center"
                 row gap=10
                   button press=reloadQueue buttonStyle="bordered-prominent" testId="retry" min-height=44 padding="8px 18px"
                     text "Try again"
@@ -667,10 +667,10 @@ component App
             else
               list id="pr-list" appearance="none" virtualized=true estimated-item-height=78 refresh=reloadQueue refreshing=pending(pulls) flex=1 min-height=0 testId="list"
                 for p in shown key=p.id
-                  box position="relative" swiperight=swipeApprove(p.id) swipeleft=swipeDequeue(p.id) contextmenu=enterBulk(p.id) touch-action="pan-y" transition="translate -exact-spring(300, 30, 1)" border-bottom="1px solid border.soft" testId=`row-${p.number}`
+                  box position="relative" press=openPr(p.id) swiperight=swipeApprove(p.id) swipeleft=swipeDequeue(p.id) contextmenu=enterBulk(p.id) touch-action="pan-y" user-select="none" transition="translate -exact-spring(300, 30, 1)" border-bottom="1px solid border.soft" testId=`row-${p.number}`
                     row swipeIndicator=true position="absolute" left=8 top=20 padding="4px 8px" border-radius=6 background-color="swipe.approve" opacity=0 scale=0.6 transition="opacity -exact-spring(300, 30, 1), scale -exact-spring(300, 30, 1)" aria-hidden=true
                       text "Approve" font-size="0.72rem" font-weight=600 color="accent.fg"
-                    row press=openPr(p.id) align-items="flex-start" gap=10 padding="11px 14px" background-color=(checkedIds.includes(p.id) ? "accent.soft" : selId == p.id ? "bg.hover" : "bg") aria-selected=(selId == p.id) testId=`tap-${p.number}`
+                    row align-items="flex-start" gap=10 padding="11px 14px" background-color=(checkedIds.includes(p.id) ? "accent.soft" : selId == p.id ? "bg.hover" : "bg") aria-selected=(selId == p.id) testId=`tap-${p.number}`
                       if bulkMode
                         row width="1.4rem" height="1.4rem" align-items="center" justify-content="center" border-radius=5 border="1px solid border" background-color=(checkedIds.includes(p.id) ? "accent" : "bg.elev") testId=`check-${p.number}`
                           text (checkedIds.includes(p.id) ? "✓" : "") font-size="0.75rem" color="accent.fg"
@@ -697,7 +697,7 @@ component App
                           if p.draft
                             text "Draft" font-size="0.68rem" color="text.muted" background-color="bg.active" padding="1px 5px" border-radius=4
                           if p.queued
-                            text "Queued" font-size="0.68rem" color="accent" background-color="accent.soft" padding="1px 5px" border-radius=4
+                            text "Queued" font-size="0.68rem" color="diff.hunk.fg" background-color="accent.soft" padding="1px 5px" border-radius=4
                       column align-items="flex-end" justify-content="center" padding="2px 0 0"
                         if p.review == "APPROVED"
                           text "✓" color="ok" font-size="0.88rem" font-weight=700 testId=`rev-${p.number}`
@@ -755,7 +755,7 @@ component App
             if submittedPullId == selectedId and submittedSummary != ""
               row align-items="center" gap=8 padding="8px 14px" background-color="ok" testId="review-submitted-banner"
                 text "✓" font-weight=700 color="accent.fg"
-                text submittedSummary font-size="0.8rem" font-weight=600 color="accent.fg" flex=1
+                text submittedSummary font-size="0.8rem" font-weight=600 color="accent.fg" flex=1 testId="review-submitted-text"
 
             // PR TAB 1: OVERVIEW
             if prTab == "overview"
@@ -772,7 +772,7 @@ component App
                       text detail.title font-size="0.98rem" font-weight=600 line-height="1.35rem" testId="overview-title"
                       row align-items="center" gap=8 flex-wrap="wrap"
                         text `@${detail.author}` font-size="0.78rem" color="text.secondary" testId="overview-author"
-                        text detail.branch font-size="0.73rem" font-family="ui-monospace" color="accent" background-color="accent.soft" padding="2px 7px" border-radius=4 testId="overview-branch"
+                        text detail.branch font-size="0.73rem" font-family="ui-monospace" color="diff.hunk.fg" background-color="accent.soft" padding="2px 7px" border-radius=4 testId="overview-branch"
                       row align-items="center" gap=10 flex-wrap="wrap"
                         text `+${detail.additions}` font-size="0.78rem" font-family="ui-monospace" color="add" font-variant-numeric="tabular-nums"
                         text `−${detail.deletions}` font-size="0.78rem" font-family="ui-monospace" color="del" font-variant-numeric="tabular-nums"
@@ -895,7 +895,7 @@ component App
                       else
                         column gap=0 testId=`diffrow-${r.id}`
                           for line in r.lines key=line.id
-                            row press=openInlineComment(r.fileIndex, line.oldNo, line.newNo, line.kind, line.text) align-items="flex-start" background-color=(line.kind == "add" ? "diff.add.bg" : line.kind == "del" ? "diff.del.bg" : line.kind == "hunk" ? "diff.hunk.bg" : "#00000000") testId=`line-${line.id}`
+                            row press=openInlineComment(r.fileIndex, line.oldNo, line.newNo, line.kind, line.text) align-items="center" min-height=24 background-color=(line.kind == "add" ? "diff.add.bg" : line.kind == "del" ? "diff.del.bg" : line.kind == "hunk" ? "diff.hunk.bg" : "#00000000") testId=`line-${line.id}`
                               if line.kind == "hunk" or line.kind == "meta"
                                 text line.text font-family="ui-monospace" font-size="0.73rem" line-height="1.1rem" line-clamp=1 flex=1 padding="2px 10px" white-space="nowrap" color=(line.kind == "hunk" ? "diff.hunk.fg" : "diff.gutter")
                               else

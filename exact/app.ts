@@ -291,7 +291,14 @@ const sources: Sources = {
       return { pulls: [], mode: 'fixture', state: 'empty', reviewCount: 0, authoredCount: 0, note: '' };
     }
     if (prefs.fixtureState === 'error') {
-      throw new Error('GitHub API unreachable (simulated offline / invalid token error)');
+      return {
+        pulls: [],
+        mode: 'fixture',
+        state: 'error',
+        reviewCount: 0,
+        authoredCount: 0,
+        note: 'GitHub API unreachable (simulated offline / invalid token error).',
+      };
     }
 
     const active = pullsFixture().filter((p) => !fixtureDequeued.has(p.id)).map(fixtureToRow);
