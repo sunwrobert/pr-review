@@ -184,6 +184,7 @@ describe('OAuth PKCE & callback state validation', () => {
 
   test('readCallback validates state and extracts code or error; exchangeOAuthCode POSTs {code, code_verifier}', async () => {
     expect(readCallback(`${APP_CALLBACK}?code=gh_code_999&state=nonce_123456`, 'nonce_123456')).toEqual({ code: 'gh_code_999' });
+    expect(readCallback(`${APP_CALLBACK}/?code=gh_code_999&state=nonce_123456`, 'nonce_123456')).toEqual({ code: 'gh_code_999' });
     expect(readCallback(`${APP_CALLBACK}?code=gh_code_999&state=wrong`, 'nonce_123456')).toEqual({ error: 'Sign-in state did not match; try again' });
     expect(readCallback(`${APP_CALLBACK}?error=access_denied&error_description=Cancelled&state=nonce_123456`, 'nonce_123456')).toEqual({ error: 'access_denied: Cancelled' });
 
