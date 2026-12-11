@@ -29,8 +29,13 @@ async function failure(response: Response): Promise<GitHubError> {
   } catch {
     message = '';
   }
+  const isRateLimit = response.status === 429
+    || (response.status === 403 && (response.headers.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(message)));
+  if (isRateLimit) {
+    return new GitHubError(response.status, 'GitHub rate limit hit, sign in to continue');
+  }
   const hint = response.status === 401 ? 'Sign in again: GitHub rejected the token'
-    : response.status === 403 || response.status === 429 ? 'GitHub rate limit or permission refused'
+    : response.status === 403 ? 'Permission refused by GitHub'
       : response.status === 404 ? 'Not found (private repo without access?)'
         : `GitHub answered ${response.status}`;
   return new GitHubError(response.status, message ? `${hint}: ${message}` : hint);
@@ -166,8 +171,90 @@ export function rollup(checks: Check[]): string {
   return checks.length ? 'SUCCESS' : '';
 }
 
+export interface PublicPatchData {
+  detail: PullDetail;
+  patch: string;
+}
+
+/** Parse a `https://github.com/{repo}/pull/{number}.patch` response into detail + unified diff. */
+export function parsePublicPatch(repo: string, number: number, raw: string): PublicPatchData {
+  const diffStart = raw.indexOf('diff --git ');
+  if (diffStart === -1) throw new GitHubError(404, 'Not a public pull request patch');
+  const header = raw.slice(0, diffStart);
+  const patch = raw.slice(diffStart);
+
+  const sha = /^From ([0-9a-f]{7,40})\b/m.exec(header)?.[1] ?? '';
+  const fromLine = /^From:\s*(.+)$/m.exec(header)?.[1]?.trim() ?? 'unknown';
+  const author = fromLine.replace(/\s*<[^>]*>\s*$/, '').trim() || 'unknown';
+  const dateLine = /^Date:\s*(.+)$/m.exec(header)?.[1]?.trim() ?? '';
+  const updatedAt = dateLine ? new Date(dateLine).toISOString() : new Date().toISOString();
+
+  // Subject may fold across multiple lines starting with whitespace.
+  const subjMatch = /^Subject:\s*([\s\S]*?)(?:\n\n|\n---)/m.exec(header);
+  const rawSubjectBlock = subjMatch?.[1] ?? '';
+  const subjectLines = rawSubjectBlock.split('\n');
+  let title = (subjectLines[0] ?? '').replace(/^\[PATCH[^\]]*\]\s*/, '').trim();
+  let idx = 1;
+  while (idx < subjectLines.length && /^\s+/.test(subjectLines[idx]!)) {
+    title += ' ' + subjectLines[idx]!.trim();
+    idx += 1;
+  }
+  const body = header.slice(header.indexOf('\n\n') + 2).split(/\n---\n/)[0]?.trim() ?? '';
+
+  // Count changed files and +/- lines directly from the unified patch.
+  let additions = 0;
+  let deletions = 0;
+  let changedFiles = 0;
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('diff --git ')) changedFiles += 1;
+    else if (line.startsWith('+') && !line.startsWith('+++')) additions += 1;
+    else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1;
+  }
+
+  return {
+    detail: {
+      pull: {
+        number,
+        title: title || `Pull request #${number}`,
+        body,
+        html_url: `https://github.com/${repo}/pull/${number}`,
+        draft: false,
+        user: { login: author },
+        updated_at: updatedAt,
+        additions,
+        deletions,
+        changed_files: changedFiles,
+        head: { ref: sha ? sha.slice(0, 7) : 'head', sha },
+        base: { ref: 'main' },
+        requested_reviewers: [],
+      },
+      checks: [],
+      reviewers: [],
+    },
+    patch,
+  };
+}
+
+export async function fetchPublicPatch(http: Http, repo: string, number: number): Promise<PublicPatchData> {
+  const response = await http(`https://github.com/${repo}/pull/${number}.patch`, {
+    method: 'GET',
+    headers: { accept: 'text/plain' },
+  });
+  if (!response.ok) throw new GitHubError(response.status, 'GitHub rate limit hit, sign in to continue');
+  const raw = await response.text();
+  return parsePublicPatch(repo, number, raw);
+}
+
 export async function pullDetail(http: Http, token: string, repo: string, number: number): Promise<PullDetail> {
-  const pull = await rest<RestPull>(http, token, `/repos/${repo}/pulls/${number}`);
+  let pull: RestPull;
+  try {
+    pull = await rest<RestPull>(http, token, `/repos/${repo}/pulls/${number}`);
+  } catch (e: unknown) {
+    if (!token && e instanceof GitHubError && (e.status === 403 || e.status === 429)) {
+      return (await fetchPublicPatch(http, repo, number)).detail;
+    }
+    throw e;
+  }
   const [runs, status, reviews] = await Promise.all([
     rest<{ check_runs: CheckRun[] }>(http, token, `/repos/${repo}/commits/${pull.head.sha}/check-runs?per_page=100`).catch(() => ({ check_runs: [] })),
     rest<{ statuses: StatusContext[] }>(http, token, `/repos/${repo}/commits/${pull.head.sha}/status`).catch(() => ({ statuses: [] })),
@@ -202,6 +289,18 @@ export async function pullFiles(http: Http, token: string, repo: string, number:
     if (batch.length < 100) break;
   }
   return files;
+}
+
+/** Fetch unified patch via REST files API, falling back to public `.patch` on unauthenticated rate limit. */
+export async function pullPatch(http: Http, token: string, repo: string, number: number): Promise<string> {
+  try {
+    return filesToPatch(await pullFiles(http, token, repo, number));
+  } catch (e: unknown) {
+    if (!token && e instanceof GitHubError && (e.status === 403 || e.status === 429)) {
+      return (await fetchPublicPatch(http, repo, number)).patch;
+    }
+    throw e;
+  }
 }
 
 /** Rebuild one unified patch from the files API so the diff scanner reads it. */
@@ -252,6 +351,7 @@ export async function dequeuePull(http: Http, token: string, repo: string, numbe
 
 export const OAUTH_AUTHORIZE = 'https://github.com/login/oauth/authorize';
 export const OAUTH_CALLBACK = 'https://exact-hello-apk.sunwrobert.workers.dev/oauth/callback';
+export const OAUTH_TOKEN_URL = 'https://exact-hello-apk.sunwrobert.workers.dev/oauth/token';
 export const APP_CALLBACK = 'prreview://oauth';
 export const OAUTH_SCOPE = 'repo read:org';
 
@@ -265,11 +365,9 @@ export async function pkceChallenge(verifier: string): Promise<string> {
   return base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
 }
 
-/** State is `<nonce>.<verifier>`: GitHub hands the worker only code and state,
- * and the worker needs the verifier for the PKCE exchange. */
+/** State is a pure random nonce; verifier stays private on the device until POST /oauth/token. */
 export function newOAuthState(random: (n: number) => Uint8Array = (n) => crypto.getRandomValues(new Uint8Array(n))): { state: string; verifier: string } {
-  const verifier = base64url(random(32));
-  return { state: `${base64url(random(16))}.${verifier}`, verifier };
+  return { state: base64url(random(16)), verifier: base64url(random(32)) };
 }
 
 export async function authorizeUrl(clientId: string, state: string, verifier: string): Promise<string> {
@@ -285,13 +383,38 @@ export async function authorizeUrl(clientId: string, state: string, verifier: st
   return `${OAUTH_AUTHORIZE}?${params.toString()}`;
 }
 
-/** Read the worker's `prreview://oauth?token=…&state=…` (or `?error=…`) redirect. */
-export function readCallback(url: string, expectedState: string): { token: string } | { error: string } {
+/** Read the worker's `prreview://oauth?code=…&state=…` (or `?error=…`) redirect. */
+export function readCallback(url: string, expectedState: string): { code: string } | { error: string } {
   const query = url.includes('?') ? url.slice(url.indexOf('?') + 1).split('#')[0]! : '';
   const params = new URLSearchParams(query);
   if (params.get('state') !== expectedState) return { error: 'Sign-in state did not match; try again' };
   const error = params.get('error');
   if (error) return { error: params.get('error_description') ? `${error}: ${params.get('error_description')}` : error };
-  const token = params.get('token') ?? '';
-  return token ? { token } : { error: 'GitHub sent no token' };
+  const code = params.get('code') ?? '';
+  return code ? { code } : { error: 'GitHub sent no authorization code' };
+}
+
+/** Exchange the authorization code + private PKCE code_verifier at the worker's POST /oauth/token. */
+export async function exchangeOAuthCode(http: Http, code: string, codeVerifier: string): Promise<{ token: string } | { error: string }> {
+  let response: Response;
+  try {
+    response = await http(OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ code, code_verifier: codeVerifier }),
+    });
+  } catch {
+    return { error: 'Could not reach OAuth token endpoint' };
+  }
+  let body: { access_token?: string; error?: string; error_description?: string } = {};
+  try {
+    body = (await response.json()) as { access_token?: string; error?: string; error_description?: string };
+  } catch {
+    body = {};
+  }
+  if (!response.ok || body.error || !body.access_token) {
+    const err = body.error_description ? `${body.error ?? 'oauth_error'}: ${body.error_description}` : (body.error ?? `Token exchange failed (${response.status})`);
+    return { error: err };
+  }
+  return { token: body.access_token };
 }

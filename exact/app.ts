@@ -11,7 +11,7 @@ import {
   authorizeUrl,
   closePull,
   dequeuePull,
-  filesToPatch,
+  exchangeOAuthCode,
   idFromUrl,
   inbox,
   liveId,
@@ -19,7 +19,7 @@ import {
   newOAuthState,
   parseLiveId,
   pullDetail,
-  pullFiles,
+  pullPatch,
   readCallback,
   rollup,
   submitReview,
@@ -33,6 +33,8 @@ declare function openAuthSession(url: string, options: { callback: string; state
 
 export const grants = [
   'net.fetch https://api.github.com',
+  'net.fetch https://github.com',
+  'net.fetch https://exact-hello-apk.sunwrobert.workers.dev',
   'auth.session https://github.com',
   'auth.callback prreview://oauth',
   'secret.keep github_token',
@@ -220,8 +222,10 @@ const sources: Sources = {
     }
     const parsed = readCallback(callbackUrl, state);
     if ('error' in parsed) return { ok: false, error: parsed.error, url: '' };
+    const exchanged = await exchangeOAuthCode(liveHttp, parsed.code, verifier);
+    if ('error' in exchanged) return { ok: false, error: exchanged.error, url: '' };
     // Never log or write token to settings.json; store only in Keystore-backed secret store.
-    store.set(TOKEN_KEY, parsed.token);
+    store.set(TOKEN_KEY, exchanged.token);
     let login = '';
     try {
       const me = await liveHttp('https://api.github.com/user', {
@@ -229,7 +233,7 @@ const sources: Sources = {
         headers: {
           accept: 'application/vnd.github+json',
           'x-github-api-version': '2022-11-28',
-          authorization: `Bearer ${parsed.token}`,
+          authorization: `Bearer ${exchanged.token}`,
         },
       });
       if (me.ok) login = ((await me.json()) as { login?: string }).login ?? '';
@@ -371,8 +375,7 @@ const sources: Sources = {
     const live = parseLiveId(String(id));
     if (live != null) {
       const token = readToken(store);
-      const files = await pullFiles(liveHttp, token, live.repo, live.number);
-      const patch = filesToPatch(files);
+      const patch = await pullPatch(liveHttp, token, live.repo, live.number);
       const shaped = shapeDiff(String(id), patch, true);
       diffCache.set(String(id), shaped);
       return shaped.data;

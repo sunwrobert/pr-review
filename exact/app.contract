@@ -200,7 +200,7 @@ component App
 
   // Settings & public PR opener.
   state settingsOpen = false
-  state publicPrDraft = "sunwrobert/pr-review#1"
+  state publicPrDraft = "expo/exact#4103"
 
   resource settings = loadSettings() as shape Settings else empty()
   resource pulls = loadPulls() as shape PullList else empty()

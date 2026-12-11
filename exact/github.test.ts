@@ -6,10 +6,13 @@ import {
   OAUTH_AUTHORIZE,
   OAUTH_CALLBACK,
   OAUTH_SCOPE,
+  OAUTH_TOKEN_URL,
   REVIEW_QUERY,
+  GitHubError,
   authorizeUrl,
   closePull,
   dequeuePull,
+  exchangeOAuthCode,
   filesToPatch,
   idFromUrl,
   inbox,
@@ -20,6 +23,7 @@ import {
   pkceChallenge,
   pullDetail,
   pullFiles,
+  pullPatch,
   readCallback,
   submitReview,
   type Http,
@@ -162,10 +166,11 @@ describe('GitHub live API request shapes (mocked HTTP)', () => {
 });
 
 describe('OAuth PKCE & callback state validation', () => {
-  test('builds GitHub authorize URL with fixed callback, scope, state, and S256 PKCE challenge', async () => {
+  test('builds GitHub authorize URL with pure-nonce state (never carrying verifier) and S256 PKCE challenge', async () => {
     const fixedRandom = (n: number) => Uint8Array.from({ length: n }, (_, i) => i + 1);
     const { state, verifier } = newOAuthState(fixedRandom);
-    expect(state).toContain(`.${verifier}`);
+    expect(state).not.toContain(verifier);
+    expect(state.length).toBeGreaterThanOrEqual(16);
 
     const url = new URL(await authorizeUrl('Ov23liPLACEHOLDER', state, verifier));
     expect(`${url.origin}${url.pathname}`).toBe(OAUTH_AUTHORIZE);
@@ -177,9 +182,80 @@ describe('OAuth PKCE & callback state validation', () => {
     expect(url.searchParams.get('code_challenge')).toBe(await pkceChallenge(verifier));
   });
 
-  test('readCallback validates state and extracts token or error', () => {
-    expect(readCallback(`${APP_CALLBACK}?token=gho_fake_999&state=abc.def`, 'abc.def')).toEqual({ token: 'gho_fake_999' });
-    expect(readCallback(`${APP_CALLBACK}?token=gho_fake_999&state=wrong`, 'abc.def')).toEqual({ error: 'Sign-in state did not match; try again' });
-    expect(readCallback(`${APP_CALLBACK}?error=access_denied&error_description=Cancelled&state=abc.def`, 'abc.def')).toEqual({ error: 'access_denied: Cancelled' });
+  test('readCallback validates state and extracts code or error; exchangeOAuthCode POSTs {code, code_verifier}', async () => {
+    expect(readCallback(`${APP_CALLBACK}?code=gh_code_999&state=nonce_123456`, 'nonce_123456')).toEqual({ code: 'gh_code_999' });
+    expect(readCallback(`${APP_CALLBACK}?code=gh_code_999&state=wrong`, 'nonce_123456')).toEqual({ error: 'Sign-in state did not match; try again' });
+    expect(readCallback(`${APP_CALLBACK}?error=access_denied&error_description=Cancelled&state=nonce_123456`, 'nonce_123456')).toEqual({ error: 'access_denied: Cancelled' });
+
+    const { calls, http } = mockHttp(() => new Response(JSON.stringify({ access_token: 'gho_exchanged_token' }), { status: 200 }));
+    const res = await exchangeOAuthCode(http, 'gh_code_999', 'verifier_secret_value_0123456789abcdef0123456789');
+    expect(res).toEqual({ token: 'gho_exchanged_token' });
+    expect(calls[0]!.method).toBe('POST');
+    expect(calls[0]!.url).toBe(OAUTH_TOKEN_URL);
+    expect(calls[0]!.body).toEqual({ code: 'gh_code_999', code_verifier: 'verifier_secret_value_0123456789abcdef0123456789' });
+  });
+});
+
+describe('Rate-limit error message and public PR .patch fallback', () => {
+  const SAMPLE_PATCH = [
+    'From 8ab6b1b83229d06fc57e533bdcf605938f22df7b Mon Sep 17 00:00:00 2001',
+    'From: 0xmosta <iamostadev@icloud.com>',
+    'Date: Thu, 10 Dec 2026 17:06:50 +0100',
+    'Subject: [PATCH] Android: generic monospace is Droid Sans Mono',
+    '',
+    'Use Droid Sans Mono on Android.',
+    '---',
+    'diff --git a/src/catalog.rs b/src/catalog.rs',
+    '--- a/src/catalog.rs',
+    '+++ b/src/catalog.rs',
+    '@@ -1,2 +1,3 @@',
+    ' fn family() {',
+    '-  "Cutive Mono"',
+    '+  "Droid Sans Mono"',
+    '+  // fallback',
+    ' }',
+    '',
+  ].join('\n');
+
+  test('falls back to github.com .patch when unauthenticated API hits 403 rate limit', async () => {
+    const http: Http = async (url) => {
+      if (url.startsWith('https://api.github.com/')) {
+        return new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+          status: 403,
+          headers: { 'x-ratelimit-remaining': '0' },
+        });
+      }
+      if (url === 'https://github.com/expo/exact/pull/4103.patch') {
+        return new Response(SAMPLE_PATCH, { status: 200, headers: { 'content-type': 'text/plain' } });
+      }
+      throw new Error(`unexpected url ${url}`);
+    };
+
+    const d = await pullDetail(http, '', 'expo/exact', 4103);
+    expect(d.pull.title).toBe('Android: generic monospace is Droid Sans Mono');
+    expect(d.pull.user.login).toBe('0xmosta');
+    expect(d.pull.additions).toBe(2);
+    expect(d.pull.deletions).toBe(1);
+    expect(d.pull.changed_files).toBe(1);
+
+    const patch = await pullPatch(http, '', 'expo/exact', 4103);
+    expect(patch).toContain('diff --git a/src/catalog.rs b/src/catalog.rs');
+  });
+
+  test('surfaces friendly rate-limit error message when authenticated API is rate-limited', async () => {
+    const http: Http = async () =>
+      new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+        status: 403,
+        headers: { 'x-ratelimit-remaining': '0' },
+      });
+
+    let err: unknown;
+    try {
+      await pullDetail(http, 'gho_token', 'expo/exact', 4103);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(GitHubError);
+    expect((err as Error).message).toBe('GitHub rate limit hit, sign in to continue');
   });
 });
