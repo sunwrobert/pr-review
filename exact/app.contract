@@ -1,19 +1,8 @@
-// ExactReview: a mobile-first GitHub PR review client, ported to Exact.
-// Core flows of the Rust/macOS app in the repository root: a queue of pull
-// requests, a diff view with honest big-diff handling (virtualized rows,
-// large and generated files start collapsed, oversized files load per file
-// and truncate with a notice), single-key navigation, and review/comment.
-//
-// Data is app.ts's: deterministic fixtures byte-identical to the Rust app's
-// benchmark harness, or live GitHub when a token is saved in Settings.
-//
-// Touch does the whole loop — browse the queue, open a pull, read the diff,
-// go back — with 44px hit targets and nothing pinned above the scrolling
-// diff: the body, the stats and the collapse controls are the list's leading
-// content and scroll away with it. The keyboard flows (j/k, gg/G, /, n/p/x,
-// c/a/q/r) are unchanged. Diff content ships as multi-line chunk rows rather
-// than one row per line, so the virtualized list measures a handful of rows
-// per viewport instead of dozens (see BENCH.md).
+// ExactReview: daily-driver mobile PR review app on Expo Exact.
+// Mirrors the Rust/Tauri desktop app's visual language (app.forma tokens)
+// and interaction model (inbox tabs, PR overview/files/diff, inline comments,
+// one-thumb review bar, long-press multi-select + bulk confirm, swipe actions,
+// and GitHub OAuth PKCE sign-in).
 
 routes nav
   home "/"
@@ -28,18 +17,35 @@ shape PullRow
   title: string
   repo: string
   author: string
+  branch: string
   additions: number
   deletions: number
   changedFiles: number
   checkState: string
   review: string
   draft: bool
+  queued: bool
+  bucket: string
   updatedLabel: string
 
 shape PullList
   pulls: PullRow[]
   mode: string
+  state: string
+  reviewCount: number
+  authoredCount: number
   note: string
+
+shape CheckItem
+  id: string
+  name: string
+  state: string
+  detail: string
+
+shape ReviewerItem
+  id: string
+  login: string
+  state: string
 
 shape PrDetail
   id: string
@@ -54,9 +60,10 @@ shape PrDetail
   deletions: number
   changedFiles: number
   review: string
+  checkState: string
+  checks: CheckItem[]
+  reviewers: ReviewerItem[]
 
-// One rendered line inside a chunk row. Hunk/meta lines render full-width;
-// context/add/del render with line-number gutters and a marker column.
 shape DiffLine
   id: string
   kind: string
@@ -64,9 +71,6 @@ shape DiffLine
   oldNo: number
   newNo: number
 
-// A row of the flattened diff list: a file header, a notice, or a chunk of
-// lines. Chunking keeps the mounted row count small no matter how many lines
-// are in view.
 shape DiffRow
   id: string
   fileIndex: number
@@ -82,6 +86,8 @@ shape DiffFile
   index: number
   name: string
   stat: string
+  additions: number
+  deletions: number
   rowCount: number
   lineCount: number
   startCollapsed: bool
@@ -105,6 +111,16 @@ shape LazyAnswer
   pullId: string
   files: LazyFileRows[]
 
+shape PendingComment
+  id: string
+  pullId: string
+  fileIndex: number
+  path: string
+  line: number
+  side: string
+  code: string
+  body: string
+
 shape Reply
   ok: bool
   error: string
@@ -112,16 +128,15 @@ shape Reply
 
 shape Settings
   mode: string
-  hasToken: bool
+  signedIn: bool
+  viewerLogin: string
+  palette: string
+  fixtureState: string
+  clientIdConfigured: bool
 
-// A file is collapsed when its start state differs from the user's flips;
-// flips from another pull (a stale key) do not count.
 fn isCollapsed(f: DiffFile, toggled: string[], key: string, pullId: string): bool =
   key == pullId ? f.startCollapsed != toggled.includes(`${f.index}`) : f.startCollapsed
 
-// The rows one file contributes to the flattened diff list. The header row is
-// rows[0] always; a collapsed file contributes it alone. A lazy file shows its
-// notice row until the per-file load answers, then its real rows.
 fn rowsOf(f: DiffFile, lazy: LazyAnswer, collapsed: bool): DiffRow[] = (collapsed ? f.rows.slice(0, 1) :
     f.lazy ? match first(lazy.files.filter(x => x.fileIndex == f.index)) { case some(x) => f.rows.slice(0, 1).concat(x.rows), case none => f.rows } :
       f.rows)
@@ -129,44 +144,106 @@ fn rowsOf(f: DiffFile, lazy: LazyAnswer, collapsed: bool): DiffRow[] = (collapse
 fn plural(n: number, one: string, many: string): string =
   n == 1 ? `1 ${one}` : `${n} ${many}`
 
+fn jsonEscape(s: string): string =
+  s.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("\n", "\\n").replaceAll("\t", "\\t")
+
+fn commentsToJson(items: PendingComment[]): string =
+  `[${items.map(c => `{"path":"${jsonEscape(c.path)}","line":${c.line},"side":"${c.side}","body":"${jsonEscape(c.body)}"}`).join(",")}]`
+
+fn idsToJson(ids: string[]): string =
+  `[${ids.map(id => `"${jsonEscape(id)}"`).join(",")}]`
+
+fn reviewEventLabel(ev: string): string =
+  ev == "APPROVE" ? "Approve" : ev == "REQUEST_CHANGES" ? "Request changes" : "Comment"
+
+fn bulkActionLabel(act: string): string =
+  act == "approve" ? "Approve" : act == "dequeue" ? "Dequeue" : act == "merge" ? "Merge" : act == "fix" ? "Fix with Devin" : "Close"
+
 component App
   resource time = exactTime() as shape Time
+  state inboxTab = "review_requests"
+  state statusFilter = "all"
   state query = ""
   state typing = false
   state selIndex = 0
-  state settingsOpen = false
-  state draftToken = ""
   state note = ""
-  // Files whose collapse state the user flipped on the open pull. `toggledKey`
-  // is that pull's id; a different pull reads as no flips.
+
+  // Multi-select & bulk confirm (mirrors desktop state.checkedIds + bulk-confirm).
+  state bulkMode = false
+  state checkedIds: string[] = []
+  state pendingBulkAction = ""
+
+  // PR screen tabs & diff state.
+  state prTab = "overview"
+  state wrapLines = false
   state toggledKey = ""
   state toggled: string[] = []
-  // The file cursor on the detail screen: which file n/p move and x collapses.
   state fileCursor = 0
-  state commenting = false
-  state descOpen = false
-  state draftComment = ""
   state ggAt = 0
+
+  // Pending inline comments & inline composer sheet.
+  state pendingComments: PendingComment[] = []
+  state inlineSeq = 0
+  state inlineFileIndex = 0
+  state inlinePath = ""
+  state inlineLine = 0
+  state inlineSide = "RIGHT"
+  state inlineCode = ""
+  state inlineDraft = ""
+
+  // Review submission sheet & submitted success state.
+  state reviewEvent = "APPROVE"
+  state reviewDraft = ""
+  state submittedPullId = ""
+  state submittedSummary = ""
+
+  // Settings & public PR opener.
+  state settingsOpen = false
+  state publicPrDraft = "sunwrobert/pr-review#1"
+
   resource settings = loadSettings() as shape Settings else empty()
   resource pulls = loadPulls() as shape PullList else empty()
   resource detail = loadDetail(selectedId) when selectedId != "" as shape PrDetail else empty()
   resource diff = loadDiff(selectedId) when selectedId != "" as shape DiffData else empty()
   resource lazyRows = loadLazyRows(selectedId, lazyKey) when lazyKey != "" as shape LazyAnswer else empty()
+
   mutation settingsSaved as shape Reply refreshes settings, pulls then afterSettings
-  mutation commented as shape Reply refreshes detail then afterComment
-  mutation approved as shape Reply refreshes detail then afterApprove
+  mutation signedInMut as shape Reply refreshes settings, pulls then afterSignIn
+  mutation signedOutMut as shape Reply refreshes settings, pulls then afterSignOut
+  mutation publicResolved as shape Reply then afterPublicResolved
+  mutation reviewSubmitted as shape Reply refreshes detail, pulls then afterReview
+  mutation bulkDone as shape Reply refreshes pulls then afterBulk
+
   derive route = top(nav).name
   derive selectedId = match stack(nav).filter(e => e.name == "pr").at(-1) { case some(e) => e.params.id, case none => "" }
-  derive shown = pulls.pulls.filter(p => query.trim() == "" or p.title.toLowerCase().includes(query.trim().toLowerCase()) or p.repo.toLowerCase().includes(query.trim().toLowerCase()) or p.number.toString() == query.trim())
+  derive tabPulls = pulls.pulls.filter(p => p.bucket == inboxTab)
+  derive statusPulls = tabPulls.filter(p => statusFilter == "all" or (statusFilter == "ready" and p.checkState == "SUCCESS" and not p.draft) or (statusFilter == "failing" and (p.checkState == "FAILURE" or p.review == "CHANGES_REQUESTED")))
+  derive shown = statusPulls.filter(p => query.trim() == "" or p.title.toLowerCase().includes(query.trim().toLowerCase()) or p.repo.toLowerCase().includes(query.trim().toLowerCase()) or p.author.toLowerCase().includes(query.trim().toLowerCase()) or p.number.toString() == query.trim())
   derive selId = match shown.at(selIndex) { case some(p) => p.id, case none => "" }
+  derive checkedPulls = pulls.pulls.filter(p => checkedIds.includes(p.id))
+  derive prPendingComments = pendingComments.filter(c => c.pullId == selectedId)
   derive rows = diff.files.map(f => rowsOf(f, lazyRows, isCollapsed(f, toggled, toggledKey, selectedId))).flat()
   derive lazyKey = diff.pullId == selectedId ? diff.files.filter(f => f.lazy and not isCollapsed(f, toggled, toggledKey, selectedId)).map(f => `${f.index}`).join(",") : ""
 
   action back
     nav = back(nav)
-    descOpen = false
   action follow(url: string)
     nav = top(nav).name == "pr" and url.startsWith("/pr/") ? replace(nav, url) : go(nav, url)
+  action openPr(id: string)
+    if bulkMode
+      toggleChecked(id)
+    else
+      prTab = "overview"
+      fileCursor = 0
+      toggledKey = ""
+      toggled = []
+      nav = push(nav, path("pr", id))
+  action setInboxTab(tab: string)
+    inboxTab = tab
+    selIndex = 0
+  action setStatusFilter(f: string)
+    statusFilter = f
+    selIndex = 0
   action search(v: string)
     query = v
     selIndex = 0
@@ -178,16 +255,67 @@ component App
     typing = false
   action clearNote
     note = ""
-  action noop
-    note = note
   action reloadQueue
     refresh pulls
     if selectedId != ""
       refresh detail
       refresh diff
 
-  // Movement in the queue. The selection index is into the filtered list and
-  // clamps at both ends.
+  // Multi-select + bulk actions.
+  action toggleBulkMode
+    if bulkMode
+      bulkMode = false
+      checkedIds = []
+    else
+      bulkMode = true
+  action enterBulk(id: string)
+    bulkMode = true
+    if not checkedIds.includes(id)
+      checkedIds = checkedIds.concat([id])
+  action toggleChecked(id: string)
+    checkedIds = checkedIds.includes(id) ? checkedIds.filter(x => x != id) : checkedIds.concat([id])
+  action selectAllVisible
+    bulkMode = true
+    checkedIds = shown.slice(0, 25).map(p => p.id)
+  action clearBulk
+    bulkMode = false
+    checkedIds = []
+  action requestBulk(act: string)
+    if checkedIds.length > 0
+      pendingBulkAction = act
+      showModal("bulk-confirm")
+  action cancelBulkConfirm
+    close("bulk-confirm")
+  action confirmBulk
+    if checkedIds.length > 0 and not pending(bulkDone)
+      send bulkDone = runBulkAction(pendingBulkAction, idsToJson(checkedIds))
+  action afterBulk
+    match bulkDone
+      case some(r)
+        close("bulk-confirm")
+        if r.ok
+          let count = checkedIds.length
+          note = `${bulkActionLabel(pendingBulkAction)}: ${plural(count, "PR", "PRs")}`
+          bulkMode = false
+          checkedIds = []
+        else
+          note = r.error
+      case none
+        note = note
+
+  // Swipe actions on inbox rows.
+  action swipeApprove(id: string)
+    if not pending(bulkDone)
+      pendingBulkAction = "approve"
+      send bulkDone = runBulkAction("approve", idsToJson([id]))
+      note = "Approved PR"
+  action swipeDequeue(id: string)
+    if not pending(bulkDone)
+      pendingBulkAction = "dequeue"
+      send bulkDone = runBulkAction("dequeue", idsToJson([id]))
+      note = "Marked reviewed / dequeued"
+
+  // Queue keyboard navigation.
   action moveSel(delta: number)
     if shown.length > 0
       let next = max(0, min(shown.length - 1, selIndex + delta))
@@ -212,23 +340,27 @@ component App
     let row = shown.at(selIndex)
     match row
       case some(p)
-        nav = push(nav, path("pr", p.id))
+        openPr(p.id)
       case none
         note = note
 
-  // j/k on the detail screen walk the unfiltered queue, as the Rust app does.
+  // PR screen navigation & diff controls.
+  action setPrTab(tab: string)
+    prTab = tab
+  action toggleWrap
+    wrapLines = not wrapLines
   action openDelta(delta: number)
-    let at = pulls.pulls.map(p => p.id).indexOf(selectedId)
+    let at = tabPulls.map(p => p.id).indexOf(selectedId)
     if at >= 0
-      let row = pulls.pulls.at(at + delta)
+      let row = tabPulls.at(at + delta)
       match row
         case some(p)
           nav = replace(nav, path("pr", p.id))
           toggledKey = ""
+          toggled = []
           fileCursor = 0
         case none
           note = note
-
   action toggleFile(index: number)
     let key = `${index}`
     if toggledKey != selectedId
@@ -239,81 +371,149 @@ component App
   action fileRowTapped(index: number, kind: string)
     if kind == "file"
       toggleFile(index)
-  action toggleDesc
-    descOpen = not descOpen
+  action jumpToFile(index: number)
+    prTab = "diff"
+    fileCursor = index
+    let target = diff.files.at(index)
+    match target
+      case some(f)
+        if isCollapsed(f, toggled, toggledKey, selectedId)
+          toggleFile(index)
+      case none
+        note = note
+    scrollIntoView("diff-list", `f${index}`, block="start")
   action moveFileCursor(delta: number)
     if diff.fileCount > 0
       let next = max(0, min(diff.fileCount - 1, fileCursor + delta))
       fileCursor = next
-      scrollIntoView("diff-list", `f${next}`, block="nearest")
+      if prTab != "diff"
+        prTab = "diff"
+      scrollIntoView("diff-list", `f${next}`, block="start")
   action collapseAll(collapse: bool)
     toggledKey = selectedId
     toggled = diff.files.filter(f => f.startCollapsed != collapse).map(f => `${f.index}`)
 
-  // Review.
-  action openComment
-    commenting = true
-    draftComment = ""
-    showModal("comment")
-  action editComment(v: string)
-    draftComment = v
-  action closeComment
-    commenting = false
-    close("comment")
-  action commentKey(k: string, e: KeyboardEvent)
-    if k == "Enter" and not e.shiftKey
-      preventDefault()
-      sendComment()
-  action sendComment
-    if draftComment.trim() != "" and not pending(commented)
-      send commented = postComment(selectedId, draftComment.trim())
-  action afterComment
-    match commented
+  // Inline comment composer anchored to a diff line.
+  action openInlineComment(fileIdx: number, oldNo: number, newNo: number, kind: string, code: string)
+    if kind != "hunk" and kind != "meta"
+      let pathName = match diff.files.at(fileIdx) { case some(f) => f.name, case none => "" }
+      inlineFileIndex = fileIdx
+      inlinePath = pathName
+      inlineSide = kind == "del" ? "LEFT" : "RIGHT"
+      inlineLine = kind == "del" ? (oldNo > 0 ? oldNo : 1) : (newNo > 0 ? newNo : 1)
+      inlineCode = code.trim()
+      inlineDraft = ""
+      showModal("inline-comment")
+  action editInlineDraft(v: string)
+    inlineDraft = v
+  action closeInlineComment
+    close("inline-comment")
+  action saveInlineComment
+    if inlineDraft.trim() != ""
+      let nextId = inlineSeq + 1
+      inlineSeq = nextId
+      pendingComments = pendingComments.concat([PendingComment(id=`pc-${nextId}`, pullId=selectedId, fileIndex=inlineFileIndex, path=inlinePath, line=inlineLine, side=inlineSide, code=inlineCode, body=inlineDraft.trim())])
+      inlineDraft = ""
+      close("inline-comment")
+      note = `Added inline comment on ${inlinePath}:${inlineLine}`
+  action removePendingComment(cid: string)
+    pendingComments = pendingComments.filter(c => c.id != cid)
+
+  // Submit review sheet.
+  action openReviewSheet(ev: string)
+    reviewEvent = ev
+    reviewDraft = ""
+    showModal("review-sheet")
+  action pickReviewEvent(ev: string)
+    reviewEvent = ev
+  action editReviewDraft(v: string)
+    reviewDraft = v
+  action closeReviewSheet
+    close("review-sheet")
+  action sendReview
+    if not pending(reviewSubmitted)
+      let comments = commentsToJson(prPendingComments)
+      send reviewSubmitted = submitPrReview(selectedId, reviewEvent, reviewDraft.trim(), comments)
+  action afterReview
+    match reviewSubmitted
       case some(r)
         if r.ok
-          commenting = false
-          close("comment")
-          note = "Comment posted"
-          draftComment = ""
+          let count = prPendingComments.length
+          pendingComments = pendingComments.filter(c => c.pullId != selectedId)
+          let summary = count > 0 ? `${reviewEventLabel(reviewEvent)} submitted with ${plural(count, "inline comment", "inline comments")}` : `${reviewEventLabel(reviewEvent)} submitted`
+          submittedPullId = selectedId
+          submittedSummary = summary
+          reviewDraft = ""
+          close("review-sheet")
+          note = summary
         else
           note = r.error
       case none
         note = note
-  action approve
-    if not pending(approved)
-      send approved = postApproval(selectedId)
-  action afterApprove
-    match approved
-      case some(r)
-        note = r.ok ? "Approved" : r.error
-      case none
-        note = note
 
-  // Settings.
+  // Settings, OAuth sign-in, palette, fixture state, public PR opener.
   action openSettings
     settingsOpen = true
-    draftToken = ""
     showModal("settings")
   action closeSettings
     settingsOpen = false
     close("settings")
-  action editToken(v: string)
-    draftToken = v
   action pickMode(mode: string)
-    send settingsSaved = saveSettings(mode, "")
-  action saveToken
-    send settingsSaved = saveSettings(settings.mode, draftToken.trim())
-  action forgetToken
-    send settingsSaved = saveSettings(settings.mode, "forget")
+    send settingsSaved = saveSettings(mode, settings.palette, settings.fixtureState)
+  action pickPalette(p: string)
+    setMode("palette", p)
+    send settingsSaved = saveSettings(settings.mode, p, settings.fixtureState)
+  action pickFixtureState(fs: string)
+    send settingsSaved = saveSettings("fixture", settings.palette, fs)
   action afterSettings
     match settingsSaved
       case some(r)
-        note = r.ok ? "Settings saved" : r.error
+        note = r.ok ? "Settings updated" : r.error
+      case none
+        note = note
+  action startOAuthSignIn
+    if not pending(signedInMut)
+      send signedInMut = signInGitHub()
+  action cancelOAuthSignIn
+    signedInMut = none
+    note = "Sign-in cancelled"
+  action afterSignIn
+    match signedInMut
+      case some(r)
+        note = r.ok ? "Signed in with GitHub" : r.error
+      case none
+        note = note
+  action startOAuthSignOut
+    if not pending(signedOutMut)
+      send signedOutMut = signOutGitHub()
+  action afterSignOut
+    match signedOutMut
+      case some(r)
+        note = r.ok ? "Signed out" : r.error
+      case none
+        note = note
+  action editPublicPr(v: string)
+    publicPrDraft = v
+  action openPublicPr
+    if publicPrDraft.trim() != ""
+      send publicResolved = resolvePublicPr(publicPrDraft.trim())
+  action afterPublicResolved
+    match publicResolved
+      case some(r)
+        if r.ok and r.url != ""
+          settingsOpen = false
+          close("settings")
+          prTab = "overview"
+          fileCursor = 0
+          toggledKey = ""
+          toggled = []
+          nav = push(nav, r.url)
+        else
+          note = r.error
       case none
         note = note
 
-  // The keyboard. Keys bubble here at the root; a field being edited swallows
-  // everything but Escape. Modifier chords are left to the host.
+  // Hardware keyboard shortcuts (mirrors desktop).
   action keyPressed(k: string, e: KeyboardEvent)
     if typing
       if k == "Escape"
@@ -338,9 +538,9 @@ component App
           case none
             note = note
       else if k == "c"
-        openComment()
+        openReviewSheet("COMMENT")
       else if k == "a"
-        approve()
+        openReviewSheet("APPROVE")
       else if k == "q" or k == "Escape"
         nav = back(nav)
       else if k == "r"
@@ -369,8 +569,11 @@ component App
         focusFilter()
         ggAt = 0
       else if k == "Escape"
-        query = ""
-        selIndex = 0
+        if bulkMode
+          clearBulk()
+        else
+          query = ""
+          selIndex = 0
         ggAt = 0
       else if k == "r"
         reloadQueue()
@@ -379,145 +582,458 @@ component App
         ggAt = 0
 
   task toastTimer when note != ""
-    after(2600, clearNote)
+    after(2800, clearNote)
 
   view
-    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow key=keyPressed testId="app" width="100%" height="100%"
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow key=keyPressed testId="app" width="100%" height="100%" color-scheme="dark" background-color="bg" color="text.primary"
       for e in stack(nav) key=e.id
         if e.name == "home"
-          column navigationKey=`${e.id}` navigationScroll="pr-list" position="absolute" inset=0 display="flex" flex-direction="column"
-            header display="flex" flex-direction="column" gap=8 padding="8px 16px"
+          column navigationKey=`${e.id}` navigationBar="none" navigationScroll="pr-list" position="absolute" inset=0 display="flex" flex-direction="column" background-color="bg"
+            // Top bar + tabs + search
+            header display="flex" flex-direction="column" gap=8 padding="10px 14px 8px" background-color="bg.elev" border-bottom="1px solid border"
               row align-items="center" gap=8
-                text "Review requested" role="heading" aria-level=1 flex=1 testId="home-title"
-                button press=openSettings aria-label="Settings" testId="open-settings" padding=12
+                text "PR Review" role="heading" aria-level=1 font-weight=600 font-size="1.05rem" flex=1 testId="home-title"
+                if settings.mode == "fixture"
+                  text "Fixture" font-size="0.7rem" color="text.muted" padding="3px 7px" border-radius=6 background-color="bg.active" testId="mode-pill"
+                else
+                  text (settings.signedIn ? `@${settings.viewerLogin}` : "Live") font-size="0.7rem" color="accent" padding="3px 7px" border-radius=6 background-color="accent.soft" testId="mode-pill"
+                button press=toggleBulkMode testId="toggle-select" min-height=36 padding="6px 10px" border-radius=6 background-color=(bulkMode ? "accent" : "bg.hover")
+                  text (bulkMode ? "Done" : "Select") font-size="0.78rem" color=(bulkMode ? "accent.fg" : "text.secondary")
+                button press=openSettings aria-label="Settings" testId="open-settings" min-height=36 min-width=36 padding=8 border-radius=6 background-color="bg.hover"
                   image "symbol:settings"
-              input id="filter" type="search" value=query input=search focus=typeStarted blur=typeEnded placeholder="Filter  ( / )" aria-label="Filter pull requests" testId="filter" width="100%" min-height=44
-            if pulls.note != ""
-              text pulls.note font="-exact-footnote" padding="4px 16px" testId="mode-note"
+
+              // Primary inbox tabs: Review requests / My open PRs
+              row role="tablist" aria-label="Inbox queues" gap=6 background-color="bg" padding=3 border-radius=6 border="1px solid border"
+                button role="tab" aria-selected=(inboxTab == "review_requests") press=setInboxTab("review_requests") testId="tab-review" flex=1 min-height=36 padding="6px 8px" border-radius=5 background-color=(inboxTab == "review_requests" ? "bg.active" : "#00000000")
+                  row align-items="center" justify-content="center" gap=6
+                    text "Review requests" font-size="0.8rem" font-weight=(inboxTab == "review_requests" ? 600 : 400) color=(inboxTab == "review_requests" ? "text.primary" : "text.muted")
+                    text `${pulls.reviewCount}` font-size="0.72rem" font-variant-numeric="tabular-nums" color=(inboxTab == "review_requests" ? "accent.fg" : "text.muted") background-color=(inboxTab == "review_requests" ? "accent" : "bg.hover") padding="1px 6px" border-radius=10 testId="count-review"
+                button role="tab" aria-selected=(inboxTab == "my_open_prs") press=setInboxTab("my_open_prs") testId="tab-authored" flex=1 min-height=36 padding="6px 8px" border-radius=5 background-color=(inboxTab == "my_open_prs" ? "bg.active" : "#00000000")
+                  row align-items="center" justify-content="center" gap=6
+                    text "My open PRs" font-size="0.8rem" font-weight=(inboxTab == "my_open_prs" ? 600 : 400) color=(inboxTab == "my_open_prs" ? "text.primary" : "text.muted")
+                    text `${pulls.authoredCount}` font-size="0.72rem" font-variant-numeric="tabular-nums" color=(inboxTab == "my_open_prs" ? "accent.fg" : "text.muted") background-color=(inboxTab == "my_open_prs" ? "accent" : "bg.hover") padding="1px 6px" border-radius=10 testId="count-authored"
+
+              // Search + quick chips
+              row align-items="center" gap=6
+                input id="filter" type="search" value=query input=search focus=typeStarted blur=typeEnded placeholder="Filter title, repo, author, #…" aria-label="Filter pull requests" testId="filter" flex=1 min-height=38
+              row gap=6 align-items="center"
+                button press=setStatusFilter("all") testId="chip-all" padding="4px 10px" border-radius=6 background-color=(statusFilter == "all" ? "accent.soft" : "bg.hover")
+                  text "All" font-size="0.74rem" color=(statusFilter == "all" ? "accent" : "text.muted")
+                button press=setStatusFilter("ready") testId="chip-ready" padding="4px 10px" border-radius=6 background-color=(statusFilter == "ready" ? "accent.soft" : "bg.hover")
+                  text "Ready" font-size="0.74rem" color=(statusFilter == "ready" ? "ok" : "text.muted")
+                button press=setStatusFilter("failing") testId="chip-failing" padding="4px 10px" border-radius=6 background-color=(statusFilter == "failing" ? "accent.soft" : "bg.hover")
+                  text "Attention" font-size="0.74rem" color=(statusFilter == "failing" ? "bad" : "text.muted")
+                row flex=1
+                text `${shown.length} of ${tabPulls.length}` role="status" font-size="0.72rem" color="text.muted" font-variant-numeric="tabular-nums" testId="counts"
+
+            // Body states: error / loading / signed-out / empty / virtualized list
             if failed(pulls)
-              column flex=1 align-items="center" justify-content="center" gap=12 padding=24
-                text "The queue couldn't be loaded." testId="load-error"
-                button press=reloadQueue buttonStyle="bordered" testId="retry"
-                  text "Try Again"
+              column flex=1 align-items="center" justify-content="center" gap=12 padding=24 testId="error-state"
+                text "Could not load pull requests" font-weight=600 font-size="1rem" color="bad" testId="load-error"
+                text "Check your network connection or sign in with GitHub again." font-size="0.82rem" color="text.muted" text-align="center"
+                row gap=10
+                  button press=reloadQueue buttonStyle="bordered-prominent" testId="retry" min-height=44 padding="8px 18px"
+                    text "Try again"
+                  button press=openSettings buttonStyle="bordered" testId="error-open-settings" min-height=44 padding="8px 14px"
+                    text "Settings"
+            else if pulls.state == "loading"
+              column flex=1 gap=10 padding="14px 14px" testId="loading-skeleton"
+                for i in [1, 2, 3, 4, 5, 6] key=i
+                  column gap=8 padding="12px 12px" border-radius=6 background-color="bg.elev" border="1px solid border.soft"
+                    row gap=8 align-items="center"
+                      box width=10 height=10 border-radius=5 background-color="skeleton"
+                      box width="72%" height=14 border-radius=4 background-color="skeleton"
+                    row gap=8
+                      box width="35%" height=11 border-radius=4 background-color="skeleton"
+                      box width="20%" height=11 border-radius=4 background-color="skeleton"
+            else if pulls.state == "signed_out"
+              column flex=1 align-items="center" justify-content="center" gap=14 padding=24 testId="signed-out-state"
+                text "Sign in to GitHub" font-weight=600 font-size="1.05rem"
+                text pulls.note font-size="0.82rem" color="text.muted" text-align="center" testId="mode-note"
+                button press=startOAuthSignIn buttonStyle="bordered-prominent" testId="home-oauth-signin" min-height=44 padding="10px 20px"
+                  text "Sign in with GitHub"
+                button press=openSettings buttonStyle="bordered" testId="home-open-settings" min-height=44 padding="8px 16px"
+                  text "Open public PR or Settings"
+            else if pulls.state == "empty" or shown.length == 0
+              column flex=1 align-items="center" justify-content="center" gap=10 padding=24 testId="empty-state"
+                text (inboxTab == "review_requests" ? "No review requests" : "No open pull requests") font-weight=600 font-size="1rem" testId="empty-title"
+                text (query.trim() != "" ? `No pull requests match "${query.trim()}".` : "You are all caught up.") font-size="0.82rem" color="text.muted" text-align="center"
+                row gap=8
+                  if query.trim() != ""
+                    button press=search("") buttonStyle="bordered" testId="clear-filter" min-height=44 padding="8px 14px"
+                      text "Clear filter"
+                  button press=reloadQueue buttonStyle="bordered" testId="empty-refresh" min-height=44 padding="8px 14px"
+                    text "Refresh"
             else
-              list id="pr-list" appearance="none" virtualized=true estimated-item-height=57 flex=1 min-height=0 testId="list"
-                row padding="2px 16px 6px" align-items="baseline" gap=8
-                  text `${shown.length} of ${pulls.pulls.length}` role="status" font="-exact-caption1" color="-exact-secondary-label" testId="counts"
-                  if pulls.mode == "fixture"
-                    text "offline fixture" font="-exact-caption1" color="-exact-secondary-label"
+              list id="pr-list" appearance="none" virtualized=true estimated-item-height=78 refresh=reloadQueue refreshing=pending(pulls) flex=1 min-height=0 testId="list"
                 for p in shown key=p.id
-                  link href=path("pr", p.id) aria-selected=(selId == p.id) testId=`row-${p.number}`
-                    row align-items="center" gap=10 padding="10px 16px" background-color=(selId == p.id ? "light-dark(#3a5a8c12, #3a5a8c40)" : "#00000000")
-                      column flex=1 min-width=0 gap=1
-                        row align-items="baseline" gap=8 flex-wrap="wrap"
-                          text `#${p.number}` font="-exact-caption1" line-height="1.25rem" color="-exact-secondary-label" font-variant-numeric="tabular-nums"
-                          text p.title line-height="1.25rem" flex=1 min-width=0 testId=`title-${p.number}`
+                  box position="relative" swiperight=swipeApprove(p.id) swipeleft=swipeDequeue(p.id) contextmenu=enterBulk(p.id) touch-action="pan-y" transition="translate -exact-spring(300, 30, 1)" border-bottom="1px solid border.soft" testId=`row-${p.number}`
+                    row swipeIndicator=true position="absolute" left=8 top=20 padding="4px 8px" border-radius=6 background-color="swipe.approve" opacity=0 scale=0.6 transition="opacity -exact-spring(300, 30, 1), scale -exact-spring(300, 30, 1)" aria-hidden=true
+                      text "Approve" font-size="0.72rem" font-weight=600 color="accent.fg"
+                    row press=openPr(p.id) align-items="flex-start" gap=10 padding="11px 14px" background-color=(checkedIds.includes(p.id) ? "accent.soft" : selId == p.id ? "bg.hover" : "bg") aria-selected=(selId == p.id) testId=`tap-${p.number}`
+                      if bulkMode
+                        row width="1.4rem" height="1.4rem" align-items="center" justify-content="center" border-radius=5 border="1px solid border" background-color=(checkedIds.includes(p.id) ? "accent" : "bg.elev") testId=`check-${p.number}`
+                          text (checkedIds.includes(p.id) ? "✓" : "") font-size="0.75rem" color="accent.fg"
+                      else
+                        column padding="4px 0 0" align-items="center" width="0.9rem"
+                          if p.checkState == "SUCCESS"
+                            text "●" color="ok" font-size="0.62rem"
+                          else if p.checkState == "FAILURE" or p.checkState == "ERROR"
+                            text "●" color="bad" font-size="0.62rem"
+                          else if p.checkState == "PENDING" or p.checkState == "EXPECTED"
+                            text "●" color="wait" font-size="0.62rem"
+                          else
+                            text "○" color="text.muted" font-size="0.62rem"
+                      column flex=1 min-width=0 gap=4
+                        row align-items="baseline" gap=6
+                          text `#${p.number}` font-size="0.74rem" font-family="ui-monospace" color="text.muted" font-variant-numeric="tabular-nums"
+                          text p.title font-size="0.86rem" font-weight=500 line-height="1.25rem" line-clamp=2 flex=1 min-width=0 color="text.primary" testId=`title-${p.number}`
                         row align-items="center" gap=8 flex-wrap="wrap"
-                          text `${p.repo} · ${p.author}` font="-exact-caption1" line-height="1rem" color="-exact-secondary-label"
-                          text `+${p.additions}` font="-exact-caption1" line-height="1rem" color="light-dark(#166f2f, #3fb950)" font-variant-numeric="tabular-nums"
-                          text `−${p.deletions}` font="-exact-caption1" line-height="1rem" color="light-dark(#b91c1c, #f85149)" font-variant-numeric="tabular-nums"
-                          text p.updatedLabel font="-exact-caption1" line-height="1rem" color="-exact-secondary-label"
-                      row align-items="center" gap=6
-                        if p.draft
-                          text "Draft" font="-exact-caption1" color="-exact-secondary-label"
+                          text p.repo font-size="0.73rem" color="text.secondary"
+                          text p.author font-size="0.73rem" color="text.muted"
+                          text `+${p.additions}` font-size="0.73rem" font-family="ui-monospace" color="add" font-variant-numeric="tabular-nums"
+                          text `−${p.deletions}` font-size="0.73rem" font-family="ui-monospace" color="del" font-variant-numeric="tabular-nums"
+                          text p.updatedLabel font-size="0.72rem" color="text.muted" font-variant-numeric="tabular-nums"
+                          if p.draft
+                            text "Draft" font-size="0.68rem" color="text.muted" background-color="bg.active" padding="1px 5px" border-radius=4
+                          if p.queued
+                            text "Queued" font-size="0.68rem" color="accent" background-color="accent.soft" padding="1px 5px" border-radius=4
+                      column align-items="flex-end" justify-content="center" padding="2px 0 0"
                         if p.review == "APPROVED"
-                          text "✓" color="light-dark(#166f2f, #3fb950)" font-size="0.8rem"
+                          text "✓" color="ok" font-size="0.88rem" font-weight=700 testId=`rev-${p.number}`
                         else if p.review == "CHANGES_REQUESTED"
-                          text "✗" color="light-dark(#b91c1c, #f85149)" font-size="0.8rem"
-                        if p.checkState == "SUCCESS"
-                          text "●" color="light-dark(#166f2f, #3fb950)" font-size="0.625rem"
-                        else if p.checkState == "FAILURE" or p.checkState == "ERROR"
-                          text "●" color="light-dark(#b91c1c, #f85149)" font-size="0.625rem"
-                        else if p.checkState == "PENDING" or p.checkState == "EXPECTED"
-                          text "●" color="light-dark(#8a5a00, #d4a72c)" font-size="0.625rem"
+                          text "✗" color="bad" font-size="0.88rem" font-weight=700 testId=`rev-${p.number}`
+                        else
+                          text "·" color="text.muted" font-size="0.88rem" testId=`rev-${p.number}`
+
+            // Sticky bottom bulk action bar (mirrors desktop bulk bar)
+            if bulkMode
+              column gap=6 padding="10px 12px 12px" background-color="bg.elev" border-top="1px solid border" testId="bulk-bar"
+                row align-items="center" gap=8
+                  text `${checkedIds.length} selected` font-size="0.8rem" font-weight=600 flex=1 testId="bulk-count"
+                  button press=selectAllVisible testId="bulk-all" padding="4px 10px" border-radius=6 background-color="bg.hover"
+                    text "All" font-size="0.75rem" color="text.secondary"
+                  button press=clearBulk testId="bulk-clear" padding="4px 10px" border-radius=6 background-color="bg.hover"
+                    text "Clear" font-size="0.75rem" color="text.secondary"
+                row gap=6 flex-wrap="wrap"
+                  button press=requestBulk("approve") disabled=(checkedIds.length == 0) testId="bulk-approve" min-height=40 padding="6px 10px" border-radius=6 background-color="ok" flex=1
+                    text "Approve" font-size="0.78rem" font-weight=600 color="accent.fg"
+                  button press=requestBulk("dequeue") disabled=(checkedIds.length == 0) testId="bulk-dequeue" min-height=40 padding="6px 10px" border-radius=6 background-color="bg.active" flex=1
+                    text "Dequeue" font-size="0.78rem" color="text.primary"
+                  button press=requestBulk("merge") disabled=(checkedIds.length == 0) testId="bulk-merge" min-height=40 padding="6px 10px" border-radius=6 background-color="accent" flex=1
+                    text "Merge" font-size="0.78rem" font-weight=600 color="accent.fg"
+                  button press=requestBulk("fix") disabled=(checkedIds.length == 0) testId="bulk-fix" min-height=40 padding="6px 10px" border-radius=6 background-color="bg.active"
+                    text "Fix" font-size="0.78rem" color="text.primary"
+                  button press=requestBulk("close") disabled=(checkedIds.length == 0) testId="bulk-close" min-height=40 padding="6px 10px" border-radius=6 background-color="bad"
+                    text "Close" font-size="0.78rem" font-weight=600 color="accent.fg"
+
         if e.name == "pr"
-          column navigationKey=`${e.id}` navigationScroll="diff-list" position="absolute" inset=0 display="flex" flex-direction="column"
-            header display="flex" align-items="center" gap=8 padding="6px 8px"
-              button id="back" press=back aria-label="Back" testId="detail-back" padding=12
-                image "symbol:back"
-              column flex=1 min-width=0
-                text detail.title role="heading" aria-level=2 line-clamp=1 testId="detail-title"
-                text `${detail.repo} #${detail.number} · ${detail.author}` font="-exact-caption1" color="-exact-secondary-label" line-clamp=1
-              button press=approve testId="approve" min-height=44 padding="8px 14px"
-                text "Approve"
-              button press=openComment testId="open-comment" min-height=44 padding="8px 14px"
-                text "Comment"
-            column flex=1 min-height=0
-              list id="diff-list" appearance="none" virtualized=true estimated-item-height=1152 flex=1 min-height=0 testId="diff"
-                column gap=12 padding="10px 16px 16px"
+          column navigationKey=`${e.id}` navigationBar="none" navigationScroll="diff-list" position="absolute" inset=0 display="flex" flex-direction="column" background-color="bg"
+            // Compact PR header with Prev/Next PR
+            header display="flex" flex-direction="column" gap=6 padding="8px 10px 6px" background-color="bg.elev" border-bottom="1px solid border"
+              row align-items="center" gap=6
+                button id="back" press=back aria-label="Back" testId="detail-back" min-height=40 min-width=40 padding=8 border-radius=6
+                  image "symbol:back"
+                column flex=1 min-width=0
+                  text `${detail.repo} #${detail.number}` font-size="0.74rem" font-family="ui-monospace" color="text.muted" line-clamp=1 testId="detail-repo"
+                  text detail.title role="heading" aria-level=2 font-size="0.88rem" font-weight=600 line-clamp=1 testId="detail-title"
+                button press=openDelta(-1) aria-label="Previous PR" testId="prev-pr" min-height=36 min-width=36 padding=6 border-radius=6 background-color="bg.hover"
+                  text "‹" font-size="1rem" color="text.secondary"
+                button press=openDelta(1) aria-label="Next PR" testId="next-pr" min-height=36 min-width=36 padding=6 border-radius=6 background-color="bg.hover"
+                  text "›" font-size="1rem" color="text.secondary"
+
+              // Sub-tabs: Overview / Files / Diff
+              row role="tablist" aria-label="Pull request sections" gap=4 background-color="bg" padding=3 border-radius=6 border="1px solid border"
+                button role="tab" aria-selected=(prTab == "overview") press=setPrTab("overview") testId="pr-tab-overview" flex=1 min-height=34 padding="5px 8px" border-radius=5 background-color=(prTab == "overview" ? "bg.active" : "#00000000")
+                  text "Overview" font-size="0.78rem" font-weight=(prTab == "overview" ? 600 : 400) color=(prTab == "overview" ? "text.primary" : "text.muted")
+                button role="tab" aria-selected=(prTab == "files") press=setPrTab("files") testId="pr-tab-files" flex=1 min-height=34 padding="5px 8px" border-radius=5 background-color=(prTab == "files" ? "bg.active" : "#00000000")
+                  text `Files (${diff.fileCount})` font-size="0.78rem" font-weight=(prTab == "files" ? 600 : 400) color=(prTab == "files" ? "text.primary" : "text.muted") font-variant-numeric="tabular-nums"
+                button role="tab" aria-selected=(prTab == "diff") press=setPrTab("diff") testId="pr-tab-diff" flex=1 min-height=34 padding="5px 8px" border-radius=5 background-color=(prTab == "diff" ? "bg.active" : "#00000000")
+                  text "Diff" font-size="0.78rem" font-weight=(prTab == "diff" ? 600 : 400) color=(prTab == "diff" ? "text.primary" : "text.muted")
+
+            // Success banner right after submitting a review
+            if submittedPullId == selectedId and submittedSummary != ""
+              row align-items="center" gap=8 padding="8px 14px" background-color="ok" testId="review-submitted-banner"
+                text "✓" font-weight=700 color="accent.fg"
+                text submittedSummary font-size="0.8rem" font-weight=600 color="accent.fg" flex=1
+
+            // PR TAB 1: OVERVIEW
+            if prTab == "overview"
+              scroll flex=1 min-height=0 testId="overview-scroll"
+                column gap=12 padding="12px 14px 20px"
                   if failed(detail)
-                    text "Couldn't load this pull request." color="light-dark(#b91c1c, #f85149)"
-                  if detail.bodyMarkdown == "" and not failed(detail)
-                    text "Loading…" color="-exact-secondary-label" testId="desc-loading"
-                  row press=toggleDesc align-items="center" gap=8 min-height=44 testId="desc-toggle" role="button" aria-expanded=descOpen
-                    text (descOpen ? "⌄" : "›") width="1rem" color="-exact-secondary-label"
-                    text "Description" font-weight=600
-                  if descOpen and detail.bodyMarkdown != ""
-                    text detail.bodyMarkdown markup="markdown" testId="desc-body"
-                  row align-items="center" gap=10 flex-wrap="wrap"
-                    text plural(diff.fileCount, "file", "files") font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums" testId="diff-stat-files"
-                    text plural(diff.totalLines, "line", "lines") font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums" testId="diff-stat-lines"
+                    column gap=8 padding=14 border-radius=6 background-color="bg.elev" border="1px solid border"
+                      text "Could not load this pull request." color="bad" font-weight=600 testId="detail-error"
+                      button press=reloadQueue buttonStyle="bordered" min-height=40 padding="6px 14px"
+                        text "Retry"
+                  else
+                    // Metadata card
+                    column gap=8 padding=12 border-radius=6 background-color="bg.elev" border="1px solid border"
+                      text detail.title font-size="0.98rem" font-weight=600 line-height="1.35rem" testId="overview-title"
+                      row align-items="center" gap=8 flex-wrap="wrap"
+                        text `@${detail.author}` font-size="0.78rem" color="text.secondary" testId="overview-author"
+                        text detail.branch font-size="0.73rem" font-family="ui-monospace" color="accent" background-color="accent.soft" padding="2px 7px" border-radius=4 testId="overview-branch"
+                      row align-items="center" gap=10 flex-wrap="wrap"
+                        text `+${detail.additions}` font-size="0.78rem" font-family="ui-monospace" color="add" font-variant-numeric="tabular-nums"
+                        text `−${detail.deletions}` font-size="0.78rem" font-family="ui-monospace" color="del" font-variant-numeric="tabular-nums"
+                        text plural(detail.changedFiles, "file", "files") font-size="0.78rem" color="text.muted"
+                        if detail.review != ""
+                          text detail.review font-size="0.72rem" font-weight=600 color=(detail.review == "APPROVED" ? "ok" : detail.review == "CHANGES_REQUESTED" ? "bad" : "text.secondary") background-color="bg.active" padding="2px 7px" border-radius=4 testId="overview-review-state"
+
+                    // Checks card
+                    column gap=6 padding=12 border-radius=6 background-color="bg.elev" border="1px solid border" testId="checks-card"
+                      text `Checks (${detail.checks.length})` font-size="0.78rem" font-weight=600 color="text.secondary"
+                      if detail.checks.length == 0
+                        text "No status checks reported." font-size="0.78rem" color="text.muted"
+                      else
+                        for chk in detail.checks key=chk.id
+                          row align-items="center" gap=8 padding="4px 0"
+                            text (chk.state == "success" ? "✓" : chk.state == "failure" ? "✗" : chk.state == "pending" ? "●" : "–") color=(chk.state == "success" ? "ok" : chk.state == "failure" ? "bad" : chk.state == "pending" ? "wait" : "text.muted") font-size="0.8rem" width="1rem"
+                            text chk.name font-size="0.8rem" color="text.primary" flex=1 min-width=0 line-clamp=1
+                            text chk.detail font-size="0.72rem" color="text.muted" line-clamp=1
+
+                    // Reviewers card
+                    column gap=6 padding=12 border-radius=6 background-color="bg.elev" border="1px solid border" testId="reviewers-card"
+                      text `Reviewers (${detail.reviewers.length})` font-size="0.78rem" font-weight=600 color="text.secondary"
+                      if detail.reviewers.length == 0
+                        text "No reviewers assigned." font-size="0.78rem" color="text.muted"
+                      else
+                        for rev in detail.reviewers key=rev.id
+                          row align-items="center" gap=8 padding="3px 0"
+                            text `@${rev.login}` font-size="0.8rem" color="text.primary" flex=1
+                            text rev.state font-size="0.7rem" color=(rev.state == "APPROVED" ? "ok" : rev.state == "CHANGES_REQUESTED" ? "bad" : "text.muted") background-color="bg.active" padding="2px 6px" border-radius=4
+
+                    // Description (Markdown)
+                    column gap=6 padding=12 border-radius=6 background-color="bg.elev" border="1px solid border" testId="desc-card"
+                      text "Description" font-size="0.78rem" font-weight=600 color="text.secondary"
+                      if detail.bodyMarkdown == ""
+                        text "No description provided." font-size="0.8rem" color="text.muted"
+                      else
+                        text detail.bodyMarkdown markup="markdown" font-size="0.82rem" line-height="1.35rem" testId="desc-body"
+
+                    // Files summary card with jump CTA
+                    column gap=6 padding=12 border-radius=6 background-color="bg.elev" border="1px solid border" testId="files-summary-card"
+                      row align-items="center" gap=8
+                        text `Changed files (${diff.fileCount})` font-size="0.78rem" font-weight=600 color="text.secondary" flex=1
+                        button press=setPrTab("files") testId="overview-view-files" padding="4px 10px" border-radius=6 background-color="accent.soft"
+                          text "Browse files ›" font-size="0.75rem" color="accent"
+                      for f in diff.files.slice(0, 5) key=f.id
+                        row press=jumpToFile(f.index) align-items="center" gap=8 padding="6px 0" border-top="1px solid border.soft"
+                          text f.name font-family="ui-monospace" font-size="0.74rem" color="text.primary" line-clamp=1 flex=1 min-width=0
+                          text `+${f.additions}` font-family="ui-monospace" font-size="0.72rem" color="add" font-variant-numeric="tabular-nums"
+                          text `−${f.deletions}` font-family="ui-monospace" font-size="0.72rem" color="del" font-variant-numeric="tabular-nums"
+
+            // PR TAB 2: FILES LIST (jump to file)
+            else if prTab == "files"
+              column flex=1 min-height=0 testId="files-pane"
+                row align-items="center" gap=10 padding="8px 14px" background-color="bg.elev" border-bottom="1px solid border.soft"
+                  text plural(diff.fileCount, "file", "files") font-size="0.76rem" color="text.secondary" font-variant-numeric="tabular-nums" testId="files-count"
+                  text plural(diff.totalLines, "line", "lines") font-size="0.76rem" color="text.muted" font-variant-numeric="tabular-nums"
+                  row flex=1
+                  button press=setPrTab("diff") testId="files-open-diff" padding="4px 10px" border-radius=6 background-color="accent.soft"
+                    text "Open Diff" font-size="0.75rem" color="accent"
+                list id="files-list" appearance="none" virtualized=true estimated-item-height=56 flex=1 min-height=0 testId="files-list"
+                  for f in diff.files key=f.id
+                    row press=jumpToFile(f.index) align-items="center" gap=8 padding="11px 14px" border-bottom="1px solid border.soft" testId=`file-jump-${f.index}`
+                      column flex=1 min-width=0 gap=2
+                        text f.name font-family="ui-monospace" font-size="0.76rem" color="text.primary" line-clamp=1
+                        row gap=8 align-items="center"
+                          text plural(f.lineCount, "line", "lines") font-size="0.7rem" color="text.muted" font-variant-numeric="tabular-nums"
+                          if f.startCollapsed
+                            text (f.generated ? "generated · collapsed" : "large · collapsed") font-size="0.68rem" color="wait" background-color="bg.active" padding="1px 5px" border-radius=4
+                      text `+${f.additions}` font-family="ui-monospace" font-size="0.74rem" color="add" font-variant-numeric="tabular-nums"
+                      text `−${f.deletions}` font-family="ui-monospace" font-size="0.74rem" color="del" font-variant-numeric="tabular-nums"
+                      text "›" color="text.muted" font-size="0.9rem"
+
+            // PR TAB 3: VIRTUALIZED CHUNKED DIFF + SWIPE FILE NAV + INLINE COMMENTS
+            else
+              column flex=1 min-height=0
+                // Diff toolbar (swipe left/right navigates between files)
+                row align-items="center" gap=6 padding="6px 10px" background-color="bg.elev" border-bottom="1px solid border" position="relative" swiperight=moveFileCursor(-1) swipeleft=moveFileCursor(1) touch-action="pan-y" testId="diff-toolbar"
+                  button press=moveFileCursor(-1) aria-label="Previous file" testId="prev-file" min-height=34 min-width=34 padding="4px 8px" border-radius=6 background-color="bg.hover"
+                    text "‹" font-size="0.9rem" color="text.secondary"
+                  text (diff.fileCount > 0 ? `${fileCursor + 1}/${diff.fileCount}` : "0/0") font-size="0.74rem" font-family="ui-monospace" color="text.secondary" font-variant-numeric="tabular-nums" testId="file-pos"
+                  button press=moveFileCursor(1) aria-label="Next file" testId="next-file" min-height=34 min-width=34 padding="4px 8px" border-radius=6 background-color="bg.hover"
+                    text "›" font-size="0.9rem" color="text.secondary"
+                  row flex=1
+                  button press=toggleWrap testId="toggle-wrap" min-height=34 padding="4px 9px" border-radius=6 background-color=(wrapLines ? "accent.soft" : "bg.hover")
+                    text (wrapLines ? "Wrap: On" : "Wrap: Off") font-size="0.72rem" color=(wrapLines ? "accent" : "text.secondary")
+                  button press=collapseAll(true) testId="collapse-all" min-height=34 padding="4px 8px" border-radius=6 background-color="bg.hover"
+                    text "Collapse" font-size="0.72rem" color="text.secondary"
+                  button press=collapseAll(false) testId="expand-all" min-height=34 padding="4px 8px" border-radius=6 background-color="bg.hover"
+                    text "Expand" font-size="0.72rem" color="text.secondary"
+
+                list id="diff-list" appearance="none" virtualized=true estimated-item-height=1152 flex=1 min-height=0 background-color="diff.bg" testId="diff"
+                  row padding="6px 12px" gap=10 align-items="center" background-color="bg.elev" border-bottom="1px solid border.soft"
+                    text plural(diff.fileCount, "file", "files") font-size="0.72rem" color="text.muted" font-variant-numeric="tabular-nums" testId="diff-stat-files"
+                    text plural(diff.totalLines, "line", "lines") font-size="0.72rem" color="text.muted" font-variant-numeric="tabular-nums" testId="diff-stat-lines"
                     if diff.droppedFiles > 0
-                      text plural(diff.droppedFiles, "file", "files") font="-exact-caption1" color="light-dark(#b91c1c, #f85149)" testId="diff-dropped"
+                      text `${diff.droppedFiles} dropped` font-size="0.72rem" color="bad" testId="diff-dropped"
                     row flex=1
-                    button press=collapseAll(true) testId="collapse-all" min-height=44 padding="8px 14px"
-                      text "Collapse all"
-                    button press=collapseAll(false) testId="expand-all" min-height=44 padding="8px 14px"
-                      text "Expand all"
+                    text "Tap any line to comment" font-size="0.7rem" color="text.muted"
                   if diff.fileCount == 0 and not failed(diff)
-                    text "Loading diff…" color="-exact-secondary-label" testId="diff-loading"
-                for r in rows key=r.id
-                  column gap=0
-                    if r.kind == "file"
-                      row press=fileRowTapped(r.fileIndex, r.kind) align-items="center" gap=8 padding="8px 16px" min-height=44 background-color="light-dark(#8a8f9818, #8a8f9824)" testId=`diffrow-${r.id}`
-                        text (match diff.files.at(r.fileIndex) { case some(f) => isCollapsed(f, toggled, toggledKey, selectedId), case none => false } ? "›" : "⌄") width="1rem" color="-exact-secondary-label"
-                        text r.text font-family="ui-monospace" font-size="0.75rem" line-clamp=1 flex=1 min-width=0 testId=`fname-${r.fileIndex}`
-                        text r.aux font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums"
-                    else if r.kind == "notice"
-                      row padding="8px 16px" testId=`diffrow-${r.id}`
-                        text r.text font-family="ui-monospace" font-size="0.75rem" line-clamp=2 color="light-dark(#0550ae, #58a6ff)"
-                    else
-                      column gap=0 testId=`diffrow-${r.id}`
-                        for line in r.lines key=line.id
-                          row align-items="center" background-color=(line.kind == "add" ? "light-dark(#2da44e1c, #2da44e26)" : line.kind == "del" ? "light-dark(#cf222e1a, #f851491f)" : line.kind == "hunk" ? "light-dark(#0969da14, #58a6ff1f)" : "#00000000")
-                            if line.kind == "hunk" or line.kind == "meta"
-                              text line.text font-family="ui-monospace" font-size="0.75rem" line-height="1rem" line-clamp=1 flex=1 padding="1px 12px" white-space="nowrap" color=(line.kind == "hunk" ? "light-dark(#0550ae, #58a6ff)" : "-exact-secondary-label")
-                            else
-                              text (line.oldNo == 0 ? "" : `${line.oldNo}`) width="2.2rem" text-align="right" font-family="ui-monospace" font-size="0.75rem" line-height="1rem" color="-exact-secondary-label" font-variant-numeric="tabular-nums" padding="1px 2px"
-                              text (line.newNo == 0 ? "" : `${line.newNo}`) width="2.2rem" text-align="right" font-family="ui-monospace" font-size="0.75rem" line-height="1rem" color="-exact-secondary-label" font-variant-numeric="tabular-nums" padding="1px 2px"
-                              text (line.kind == "add" ? "+" : line.kind == "del" ? "−" : " ") width="0.7rem" font-family="ui-monospace" font-size="0.75rem" line-height="1rem" color=(line.kind == "add" ? "light-dark(#166f2f, #3fb950)" : line.kind == "del" ? "light-dark(#b91c1c, #f85149)" : "-exact-secondary-label") padding="1px 0"
-                              text (line.text == "" ? " " : line.text) font-family="ui-monospace" font-size="0.75rem" line-height="1rem" line-clamp=1 flex=1 padding="1px 4px 1px 0" white-space="nowrap" color=(line.kind == "add" ? "light-dark(#166f2f, #3fb950)" : line.kind == "del" ? "light-dark(#b91c1c, #f85149)" : "-exact-label")
-      dialog id="comment" aria-label="Comment on this pull request"
+                    row padding=16
+                      text "Loading diff…" font-size="0.8rem" color="text.muted" testId="diff-loading"
+                  for r in rows key=r.id
+                    column gap=0
+                      if r.kind == "file"
+                        row press=fileRowTapped(r.fileIndex, r.kind) align-items="center" gap=6 padding="8px 12px" min-height=42 background-color="bg.elev" border-top="1px solid border" border-bottom="1px solid border.soft" testId=`diffrow-${r.id}`
+                          text (match diff.files.at(r.fileIndex) { case some(f) => isCollapsed(f, toggled, toggledKey, selectedId), case none => false } ? "›" : "⌄") width="0.9rem" color="text.muted"
+                          text r.text font-family="ui-monospace" font-size="0.75rem" color="text.primary" line-clamp=1 flex=1 min-width=0 testId=`fname-${r.fileIndex}`
+                          text r.aux font-size="0.7rem" color="text.muted" font-variant-numeric="tabular-nums"
+                        // Pending inline comments anchored to this file
+                        for pc in prPendingComments.filter(c => c.fileIndex == r.fileIndex) key=pc.id
+                          column gap=4 padding="8px 12px" background-color="diff.inline.bg" border-bottom="1px solid border" testId=`pending-comment-${pc.id}`
+                            row align-items="center" gap=6
+                              text `Pending · L${pc.line} (${pc.side})` font-size="0.7rem" font-weight=600 color="accent" font-family="ui-monospace" flex=1
+                              button press=removePendingComment(pc.id) testId=`remove-comment-${pc.id}` padding="2px 6px" border-radius=4 background-color="bg.hover"
+                                text "Remove" font-size="0.68rem" color="text.muted"
+                            text pc.body font-size="0.8rem" color="text.primary"
+                      else if r.kind == "notice"
+                        row padding="8px 12px" background-color="bg.elev" testId=`diffrow-${r.id}`
+                          text r.text font-family="ui-monospace" font-size="0.73rem" line-clamp=2 color="diff.hunk.fg"
+                      else
+                        column gap=0 testId=`diffrow-${r.id}`
+                          for line in r.lines key=line.id
+                            row press=openInlineComment(r.fileIndex, line.oldNo, line.newNo, line.kind, line.text) align-items="flex-start" background-color=(line.kind == "add" ? "diff.add.bg" : line.kind == "del" ? "diff.del.bg" : line.kind == "hunk" ? "diff.hunk.bg" : "#00000000") testId=`line-${line.id}`
+                              if line.kind == "hunk" or line.kind == "meta"
+                                text line.text font-family="ui-monospace" font-size="0.73rem" line-height="1.1rem" line-clamp=1 flex=1 padding="2px 10px" white-space="nowrap" color=(line.kind == "hunk" ? "diff.hunk.fg" : "diff.gutter")
+                              else
+                                text (line.oldNo == 0 ? "" : `${line.oldNo}`) width="2rem" text-align="right" font-family="ui-monospace" font-size="0.7rem" line-height="1.1rem" color="diff.gutter" font-variant-numeric="tabular-nums" padding="1px 2px"
+                                text (line.newNo == 0 ? "" : `${line.newNo}`) width="2rem" text-align="right" font-family="ui-monospace" font-size="0.7rem" line-height="1.1rem" color="diff.gutter" font-variant-numeric="tabular-nums" padding="1px 2px"
+                                text (line.kind == "add" ? "+" : line.kind == "del" ? "−" : " ") width="0.75rem" font-family="ui-monospace" font-size="0.74rem" line-height="1.1rem" color=(line.kind == "add" ? "add" : line.kind == "del" ? "del" : "diff.gutter") padding="1px 0"
+                                text (line.text == "" ? " " : line.text) font-family="ui-monospace" font-size="0.74rem" line-height="1.1rem" line-clamp=(wrapLines ? 0 : 1) flex=1 min-width=0 padding="1px 6px 1px 0" white-space=(wrapLines ? "pre-wrap" : "nowrap") color=(line.kind == "add" ? "add" : line.kind == "del" ? "del" : "text.primary")
+
+            // Sticky bottom one-thumb Review Action Bar
+            row align-items="center" gap=6 padding="8px 10px 10px" background-color="bg.elev" border-top="1px solid border" testId="review-bar"
+              if prPendingComments.length > 0
+                text `${prPendingComments.length}` font-size="0.74rem" font-weight=700 color="accent.fg" background-color="accent" padding="4px 8px" border-radius=12 font-variant-numeric="tabular-nums" testId="pending-count"
+              button press=openReviewSheet("APPROVE") testId="bar-approve" flex=1 min-height=42 padding="8px 8px" border-radius=6 background-color="ok"
+                text "Approve" font-size="0.8rem" font-weight=600 color="accent.fg"
+              button press=openReviewSheet("REQUEST_CHANGES") testId="bar-changes" flex=1 min-height=42 padding="8px 8px" border-radius=6 background-color="bad"
+                text "Changes" font-size="0.8rem" font-weight=600 color="accent.fg"
+              button press=openReviewSheet("COMMENT") testId="bar-comment" flex=1 min-height=42 padding="8px 8px" border-radius=6 background-color="bg.active"
+                text "Comment" font-size="0.8rem" font-weight=600 color="text.primary"
+
+      // Inline comment composer sheet anchored to a diff line
+      dialog id="inline-comment" aria-label="Add inline review comment" width="100%" box-sizing="border-box" background-color="bg.elev" color="text.primary" border="1px solid border" border-radius=10 testId="inline-sheet"
         column gap=10 padding=16
-          text "Comment" role="heading" aria-level=2
-          textarea value=draftComment input=editComment focus=typeStarted blur=typeEnded key=commentKey rows=6 placeholder="Leave a comment — Enter posts, Shift+Enter a new line" aria-label="Comment" testId="comment-body" width="70vw"
-          if pending(commented)
-            text "Posting…" font="-exact-footnote" color="-exact-secondary-label" testId="comment-pending"
-          if match commented { case some(r) => not r.ok, case none => false }
-            text (match commented { case some(r) => r.error, case none => "" }) font="-exact-footnote" color="-exact-system-red" testId="comment-error"
-          row gap=10 justify-content="flex-end"
-            button press=closeComment testId="comment-cancel" min-height=44 padding="8px 14px"
-              text "Cancel"
-            button press=sendComment buttonStyle="bordered-prominent" disabled=(draftComment.trim() == "" or pending(commented)) testId="comment-send" min-height=44 padding="8px 14px"
-              text "Comment"
-      dialog id="settings" aria-label="Settings"
+          text "Inline comment" role="heading" aria-level=2 font-weight=600
+          text `${inlinePath}:${inlineLine} (${inlineSide})` font-family="ui-monospace" font-size="0.74rem" color="accent" testId="inline-anchor"
+          if inlineCode != ""
+            text inlineCode font-family="ui-monospace" font-size="0.72rem" color="text.secondary" background-color="diff.bg" padding="6px 8px" border-radius=5 line-clamp=2
+          textarea value=inlineDraft input=editInlineDraft focus=typeStarted blur=typeEnded rows=4 placeholder="Write your inline review comment…" aria-label="Inline comment" testId="inline-body" width="100%"
+          row gap=8 justify-content="flex-end"
+            button press=closeInlineComment testId="inline-cancel" min-height=42 padding="8px 14px" border-radius=6 background-color="bg.hover"
+              text "Cancel" color="text.secondary"
+            button press=saveInlineComment disabled=(inlineDraft.trim() == "") testId="inline-save" min-height=42 padding="8px 14px" border-radius=6 background-color="accent"
+              text "Add to review" font-weight=600 color="accent.fg"
+
+      // Submit review sheet
+      dialog id="review-sheet" aria-label="Submit review" width="100%" box-sizing="border-box" background-color="bg.elev" color="text.primary" border="1px solid border" border-radius=10 testId="review-sheet"
+        column gap=10 padding=16
+          text "Submit review" role="heading" aria-level=2 font-weight=600
+          row role="radiogroup" aria-label="Review decision" gap=6
+            button role="radio" aria-checked=(reviewEvent == "APPROVE") press=pickReviewEvent("APPROVE") testId="rev-opt-approve" flex=1 min-height=38 padding="6px 8px" border-radius=6 background-color=(reviewEvent == "APPROVE" ? "ok" : "bg.hover")
+              text "Approve" font-size="0.76rem" font-weight=600 color=(reviewEvent == "APPROVE" ? "accent.fg" : "text.secondary")
+            button role="radio" aria-checked=(reviewEvent == "REQUEST_CHANGES") press=pickReviewEvent("REQUEST_CHANGES") testId="rev-opt-changes" flex=1 min-height=38 padding="6px 8px" border-radius=6 background-color=(reviewEvent == "REQUEST_CHANGES" ? "bad" : "bg.hover")
+              text "Changes" font-size="0.76rem" font-weight=600 color=(reviewEvent == "REQUEST_CHANGES" ? "accent.fg" : "text.secondary")
+            button role="radio" aria-checked=(reviewEvent == "COMMENT") press=pickReviewEvent("COMMENT") testId="rev-opt-comment" flex=1 min-height=38 padding="6px 8px" border-radius=6 background-color=(reviewEvent == "COMMENT" ? "accent" : "bg.hover")
+              text "Comment" font-size="0.76rem" font-weight=600 color=(reviewEvent == "COMMENT" ? "accent.fg" : "text.secondary")
+          text (prPendingComments.length > 0 ? `${plural(prPendingComments.length, "pending inline comment", "pending inline comments")} will be attached` : "No pending inline comments") font-size="0.76rem" color=(prPendingComments.length > 0 ? "accent" : "text.muted") testId="review-pending-summary"
+          textarea value=reviewDraft input=editReviewDraft focus=typeStarted blur=typeEnded rows=4 placeholder="Optional review summary…" aria-label="Review summary" testId="review-body" width="100%"
+          if pending(reviewSubmitted)
+            text "Submitting review…" font-size="0.76rem" color="text.muted"
+          row gap=8 justify-content="flex-end"
+            button press=closeReviewSheet testId="review-cancel" min-height=42 padding="8px 14px" border-radius=6 background-color="bg.hover"
+              text "Cancel" color="text.secondary"
+            button press=sendReview disabled=pending(reviewSubmitted) testId="review-submit" min-height=42 padding="8px 16px" border-radius=6 background-color=(reviewEvent == "APPROVE" ? "ok" : reviewEvent == "REQUEST_CHANGES" ? "bad" : "accent")
+              text `Submit ${reviewEventLabel(reviewEvent)}` font-weight=600 color="accent.fg"
+
+      // Bulk confirm sheet (mirrors desktop #bulk-confirm)
+      dialog id="bulk-confirm" aria-label="Confirm bulk action" width="100%" box-sizing="border-box" background-color="bg.elev" color="text.primary" border="1px solid border" border-radius=10 testId="bulk-confirm"
+        column gap=10 padding=16
+          text `${bulkActionLabel(pendingBulkAction)} ${plural(checkedIds.length, "pull request", "pull requests")}?` role="heading" aria-level=2 font-weight=600 testId="bulk-confirm-title"
+          column gap=4 max-height=180
+            for cp in checkedPulls.slice(0, 6) key=cp.id
+              row gap=6 align-items="baseline"
+                text `#${cp.number}` font-family="ui-monospace" font-size="0.75rem" color="text.muted"
+                text cp.title font-size="0.78rem" line-clamp=1 flex=1 min-width=0
+          text "Applied one at a time in list order. Branch protection rules still apply." font-size="0.74rem" color="text.muted"
+          row gap=8 justify-content="flex-end"
+            button press=cancelBulkConfirm testId="bulk-confirm-cancel" min-height=42 padding="8px 14px" border-radius=6 background-color="bg.hover"
+              text "Cancel" color="text.secondary"
+            button press=confirmBulk disabled=pending(bulkDone) testId="bulk-confirm-go" min-height=42 padding="8px 16px" border-radius=6 background-color=(pendingBulkAction == "close" ? "bad" : pendingBulkAction == "approve" ? "ok" : "accent")
+              text bulkActionLabel(pendingBulkAction) font-weight=600 color="accent.fg"
+
+      // Settings & GitHub OAuth sign-in sheet
+      dialog id="settings" aria-label="Settings" width="100%" box-sizing="border-box" background-color="bg.elev" color="text.primary" border="1px solid border" border-radius=10 testId="settings-sheet"
         column gap=12 padding=16
-          text "Settings" role="heading" aria-level=2
-          text `Data: ${settings.mode == "live" ? "live GitHub" : "bundled fixtures"}${settings.hasToken ? "" : " — no token saved"}` font="-exact-footnote" color="-exact-secondary-label" testId="settings-mode"
-          row gap=8 flex-wrap="wrap"
-            button press=pickMode("fixture") buttonStyle=(settings.mode == "live" ? "bordered" : "bordered-prominent") testId="mode-fixture" min-height=44 padding="8px 14px"
-              text "Fixtures"
-            button press=pickMode("live") buttonStyle=(settings.mode == "live" ? "bordered-prominent" : "bordered") testId="mode-live" min-height=44 padding="8px 14px"
-              text "Live GitHub"
-          textarea value=draftToken input=editToken focus=typeStarted blur=typeEnded rows=2 placeholder="GitHub token (stored only on this device)" aria-label="GitHub token" testId="token-field" width="70vw"
-          row gap=10 justify-content="flex-end"
-            button press=closeSettings testId="settings-close" min-height=44 padding="8px 14px"
-              text "Done"
-            if settings.hasToken
-              button press=forgetToken destructive=true testId="token-forget" min-height=44 padding="8px 14px"
-                text "Forget Token"
-            button press=saveToken buttonStyle="bordered" disabled=(draftToken.trim() == "") testId="token-save" min-height=44 padding="8px 14px"
-              text "Save Token"
+          row align-items="center"
+            text "Settings" role="heading" aria-level=2 font-weight=600 flex=1
+            button press=closeSettings testId="settings-close" min-height=36 padding="6px 12px" border-radius=6 background-color="bg.hover"
+              text "Done" font-size="0.8rem" color="text.primary"
+
+          // GitHub OAuth account card
+          column gap=8 padding=12 border-radius=6 background-color="bg" border="1px solid border" testId="oauth-card"
+            text "GitHub Account" font-size="0.78rem" font-weight=600 color="text.secondary"
+            if settings.signedIn
+              row align-items="center" gap=8
+                text "●" color="ok" font-size="0.65rem"
+                text (settings.viewerLogin != "" ? `Signed in as @${settings.viewerLogin}` : "Signed in with GitHub") font-size="0.82rem" flex=1 testId="oauth-status"
+                button press=startOAuthSignOut testId="oauth-signout" min-height=38 padding="6px 12px" border-radius=6 background-color="bad"
+                  text "Sign out" font-size="0.78rem" font-weight=600 color="accent.fg"
+            else
+              text "Sign in via GitHub OAuth (PKCE). Token is stored only in the platform Keystore." font-size="0.74rem" color="text.muted" testId="oauth-status"
+              row gap=8
+                button press=startOAuthSignIn disabled=pending(signedInMut) testId="oauth-signin" flex=1 min-height=44 padding="10px 14px" border-radius=6 background-color="accent"
+                  text (pending(signedInMut) ? "Waiting for GitHub…" : "Sign in with GitHub") font-size="0.84rem" font-weight=600 color="accent.fg"
+                if pending(signedInMut)
+                  button press=cancelOAuthSignIn testId="oauth-cancel" min-height=44 padding="8px 12px" border-radius=6 background-color="bg.hover"
+                    text "Cancel" font-size="0.78rem" color="text.secondary"
+
+          // Data mode
+          column gap=6
+            text "Data source" font-size="0.76rem" font-weight=600 color="text.secondary"
+            row gap=6
+              button press=pickMode("fixture") testId="mode-fixture" flex=1 min-height=38 padding="6px 10px" border-radius=6 background-color=(settings.mode == "fixture" ? "accent" : "bg.hover")
+                text "Fixtures" font-size="0.78rem" font-weight=600 color=(settings.mode == "fixture" ? "accent.fg" : "text.secondary")
+              button press=pickMode("live") testId="mode-live" flex=1 min-height=38 padding="6px 10px" border-radius=6 background-color=(settings.mode == "live" ? "accent" : "bg.hover")
+                text "Live GitHub" font-size="0.78rem" font-weight=600 color=(settings.mode == "live" ? "accent.fg" : "text.secondary")
+
+          // Open any public PR unauthenticated (live verification)
+          column gap=6
+            text "Open public PR (no sign-in needed)" font-size="0.76rem" font-weight=600 color="text.secondary"
+            row gap=6 align-items="center"
+              input value=publicPrDraft input=editPublicPr focus=typeStarted blur=typeEnded placeholder="owner/repo#1" aria-label="Public PR reference" testId="public-pr-input" flex=1 min-height=38
+              button press=openPublicPr testId="open-public-pr" min-height=38 padding="6px 12px" border-radius=6 background-color="bg.active"
+                text "Open" font-size="0.78rem" font-weight=600 color="text.primary"
+
+          // Theme palette (desktop themes)
+          column gap=6
+            text "Theme" font-size="0.76rem" font-weight=600 color="text.secondary"
+            row gap=6
+              button press=pickPalette("default") testId="palette-default" flex=1 min-height=36 padding="6px 8px" border-radius=6 background-color=(settings.palette == "default" ? "accent.soft" : "bg.hover")
+                text "Default" font-size="0.75rem" color=(settings.palette == "default" ? "accent" : "text.secondary")
+              button press=pickPalette("github") testId="palette-github" flex=1 min-height=36 padding="6px 8px" border-radius=6 background-color=(settings.palette == "github" ? "accent.soft" : "bg.hover")
+                text "GitHub" font-size="0.75rem" color=(settings.palette == "github" ? "accent" : "text.secondary")
+              button press=pickPalette("tokyo-night") testId="palette-tokyo" flex=1 min-height=36 padding="6px 8px" border-radius=6 background-color=(settings.palette == "tokyo-night" ? "accent.soft" : "bg.hover")
+                text "Tokyo" font-size="0.75rem" color=(settings.palette == "tokyo-night" ? "accent" : "text.secondary")
+
+          // Debug fixture states for loading / empty / error
+          column gap=6
+            text "Fixture state (debug)" font-size="0.76rem" font-weight=600 color="text.secondary"
+            row gap=6 flex-wrap="wrap"
+              button press=pickFixtureState("normal") testId="fixture-normal" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "normal" ? "accent.soft" : "bg.hover")
+                text "Normal" font-size="0.72rem" color=(settings.fixtureState == "normal" ? "accent" : "text.secondary")
+              button press=pickFixtureState("loading") testId="fixture-loading" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "loading" ? "accent.soft" : "bg.hover")
+                text "Loading" font-size="0.72rem" color=(settings.fixtureState == "loading" ? "accent" : "text.secondary")
+              button press=pickFixtureState("empty") testId="fixture-empty" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "empty" ? "accent.soft" : "bg.hover")
+                text "Empty" font-size="0.72rem" color=(settings.fixtureState == "empty" ? "accent" : "text.secondary")
+              button press=pickFixtureState("error") testId="fixture-error" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "error" ? "accent.soft" : "bg.hover")
+                text "Error" font-size="0.72rem" color=(settings.fixtureState == "error" ? "accent" : "text.secondary")
+
+      // Toast
       if note != ""
-        row press=clearNote position="absolute" bottom=18 align-self="center" padding="8px 16px" background-color="light-dark(#24292f, #f6f8fa)" border-radius=8 testId="toast"
-          text note color="light-dark(#ffffff, #24292f)" font-size="0.8rem"
+        row press=clearNote position="absolute" bottom=66 align-self="center" padding="8px 14px" background-color="bg.active" border="1px solid border" border-radius=8 testId="toast"
+          text note color="text.primary" font-size="0.78rem"
