@@ -1,4 +1,4 @@
-// ExactReview: daily-driver mobile PR review app on Expo Exact.
+// PR Review: daily-driver mobile PR review app on Expo Exact.
 // Mirrors the Rust/Tauri desktop app's visual language (app.forma tokens)
 // and interaction model (inbox tabs, PR overview/files/diff, inline comments,
 // one-thumb review bar, long-press multi-select + bulk confirm, swipe actions,
@@ -133,6 +133,7 @@ shape Settings
   palette: string
   fixtureState: string
   clientIdConfigured: bool
+  fixturesEnabled: bool
 
 fn isCollapsed(f: DiffFile, toggled: string[], key: string, pullId: string): bool =
   key == pullId ? f.startCollapsed != toggled.includes(`${f.index}`) : f.startCollapsed
@@ -200,7 +201,7 @@ component App
 
   // Settings & public PR opener.
   state settingsOpen = false
-  state publicPrDraft = "expo/exact#4103"
+  state publicPrDraft = ""
 
   resource settings = loadSettings() as shape Settings else empty()
   resource pulls = loadPulls() as shape PullList else empty()
@@ -468,13 +469,11 @@ component App
   action closeSettings
     settingsOpen = false
     close("settings")
-  action pickMode(mode: string)
-    send settingsSaved = saveSettings(mode, settings.palette, settings.fixtureState)
   action pickPalette(p: string)
     setMode("palette", p)
-    send settingsSaved = saveSettings(settings.mode, p, settings.fixtureState)
+    send settingsSaved = saveSettings(settings.mode, p, settings.fixtureState, "")
   action pickFixtureState(fs: string)
-    send settingsSaved = saveSettings("fixture", settings.palette, fs)
+    send settingsSaved = saveSettings("fixture", settings.palette, fs, "chosen")
   action afterSettings
     match settingsSaved
       case some(r)
@@ -607,34 +606,34 @@ component App
                   text "Fixture" font-size="0.7rem" color="text.muted" padding="3px 7px" border-radius=6 background-color="bg.active" testId="mode-pill"
                 else
                   text (settings.signedIn ? `@${settings.viewerLogin}` : "Live") font-size="0.7rem" color="accent" padding="3px 7px" border-radius=6 background-color="accent.soft" testId="mode-pill"
-                button press=toggleBulkMode testId="toggle-select" min-height=36 padding="6px 10px" border-radius=6 background-color=(bulkMode ? "accent" : "bg.hover")
-                  text (bulkMode ? "Done" : "Select") font-size="0.78rem" color=(bulkMode ? "accent.fg" : "text.secondary")
+                if pulls.state != "signed_out"
+                  button press=toggleBulkMode testId="toggle-select" min-height=36 padding="6px 10px" border-radius=6 background-color=(bulkMode ? "accent" : "bg.hover")
+                    text (bulkMode ? "Done" : "Select") font-size="0.78rem" color=(bulkMode ? "accent.fg" : "text.secondary")
                 button press=openSettings aria-label="Settings" testId="open-settings" min-height=36 min-width=36 padding=8 border-radius=6 background-color="bg.hover"
                   image "symbol:settings"
 
-              // Primary inbox tabs: Review requests / My open PRs
-              row role="tablist" aria-label="Inbox queues" gap=6 background-color="bg" padding=3 border-radius=6 border="1px solid border"
-                button role="tab" aria-selected=(inboxTab == "review_requests") press=setInboxTab("review_requests") testId="tab-review" flex=1 min-height=36 padding="6px 8px" border-radius=5 background-color=(inboxTab == "review_requests" ? "bg.active" : "#00000000")
-                  row align-items="center" justify-content="center" gap=6
-                    text "Review requests" font-size="0.8rem" font-weight=(inboxTab == "review_requests" ? 600 : 400) color=(inboxTab == "review_requests" ? "text.primary" : "text.muted")
-                    text `${pulls.reviewCount}` font-size="0.72rem" font-variant-numeric="tabular-nums" color=(inboxTab == "review_requests" ? "accent.fg" : "text.muted") background-color=(inboxTab == "review_requests" ? "accent" : "bg.hover") padding="1px 6px" border-radius=10 testId="count-review"
-                button role="tab" aria-selected=(inboxTab == "my_open_prs") press=setInboxTab("my_open_prs") testId="tab-authored" flex=1 min-height=36 padding="6px 8px" border-radius=5 background-color=(inboxTab == "my_open_prs" ? "bg.active" : "#00000000")
-                  row align-items="center" justify-content="center" gap=6
-                    text "My open PRs" font-size="0.8rem" font-weight=(inboxTab == "my_open_prs" ? 600 : 400) color=(inboxTab == "my_open_prs" ? "text.primary" : "text.muted")
-                    text `${pulls.authoredCount}` font-size="0.72rem" font-variant-numeric="tabular-nums" color=(inboxTab == "my_open_prs" ? "accent.fg" : "text.muted") background-color=(inboxTab == "my_open_prs" ? "accent" : "bg.hover") padding="1px 6px" border-radius=10 testId="count-authored"
-
-              // Search + quick chips
-              row align-items="center" gap=6
-                input id="filter" type="search" value=query input=search focus=typeStarted blur=typeEnded placeholder="Filter title, repo, author, #…" aria-label="Filter pull requests" testId="filter" flex=1 min-height=38
-              row gap=6 align-items="center"
-                button press=setStatusFilter("all") testId="chip-all" padding="4px 10px" border-radius=6 background-color=(statusFilter == "all" ? "accent.soft" : "bg.hover")
-                  text "All" font-size="0.74rem" color=(statusFilter == "all" ? "diff.hunk.fg" : "text.muted")
-                button press=setStatusFilter("ready") testId="chip-ready" padding="4px 10px" border-radius=6 background-color=(statusFilter == "ready" ? "accent.soft" : "bg.hover")
-                  text "Ready" font-size="0.74rem" color=(statusFilter == "ready" ? "ok" : "text.muted")
-                button press=setStatusFilter("failing") testId="chip-failing" padding="4px 10px" border-radius=6 background-color=(statusFilter == "failing" ? "accent.soft" : "bg.hover")
-                  text "Attention" font-size="0.74rem" color=(statusFilter == "failing" ? "bad" : "text.muted")
-                row flex=1
-                text `${shown.length} of ${tabPulls.length}` role="status" font-size="0.72rem" color="text.muted" font-variant-numeric="tabular-nums" testId="counts"
+              // Inbox chrome stays hidden until GitHub is connected.
+              if pulls.state != "signed_out"
+                row role="tablist" aria-label="Inbox queues" gap=6 background-color="bg" padding=3 border-radius=6 border="1px solid border"
+                  button role="tab" aria-selected=(inboxTab == "review_requests") press=setInboxTab("review_requests") testId="tab-review" flex=1 min-height=36 padding="6px 8px" border-radius=5 background-color=(inboxTab == "review_requests" ? "bg.active" : "#00000000")
+                    row align-items="center" justify-content="center" gap=6
+                      text "Review requests" font-size="0.8rem" font-weight=(inboxTab == "review_requests" ? 600 : 400) color=(inboxTab == "review_requests" ? "text.primary" : "text.muted")
+                      text `${pulls.reviewCount}` font-size="0.72rem" font-variant-numeric="tabular-nums" color=(inboxTab == "review_requests" ? "accent.fg" : "text.muted") background-color=(inboxTab == "review_requests" ? "accent" : "bg.hover") padding="1px 6px" border-radius=10 testId="count-review"
+                  button role="tab" aria-selected=(inboxTab == "my_open_prs") press=setInboxTab("my_open_prs") testId="tab-authored" flex=1 min-height=36 padding="6px 8px" border-radius=5 background-color=(inboxTab == "my_open_prs" ? "bg.active" : "#00000000")
+                    row align-items="center" justify-content="center" gap=6
+                      text "My open PRs" font-size="0.8rem" font-weight=(inboxTab == "my_open_prs" ? 600 : 400) color=(inboxTab == "my_open_prs" ? "text.primary" : "text.muted")
+                      text `${pulls.authoredCount}` font-size="0.72rem" font-variant-numeric="tabular-nums" color=(inboxTab == "my_open_prs" ? "accent.fg" : "text.muted") background-color=(inboxTab == "my_open_prs" ? "accent" : "bg.hover") padding="1px 6px" border-radius=10 testId="count-authored"
+                row align-items="center" gap=6
+                  input id="filter" type="search" value=query input=search focus=typeStarted blur=typeEnded placeholder="Filter title, repo, author, #…" aria-label="Filter pull requests" testId="filter" flex=1 min-height=38
+                row gap=6 align-items="center"
+                  button press=setStatusFilter("all") testId="chip-all" padding="4px 10px" border-radius=6 background-color=(statusFilter == "all" ? "accent.soft" : "bg.hover")
+                    text "All" font-size="0.74rem" color=(statusFilter == "all" ? "diff.hunk.fg" : "text.muted")
+                  button press=setStatusFilter("ready") testId="chip-ready" padding="4px 10px" border-radius=6 background-color=(statusFilter == "ready" ? "accent.soft" : "bg.hover")
+                    text "Ready" font-size="0.74rem" color=(statusFilter == "ready" ? "ok" : "text.muted")
+                  button press=setStatusFilter("failing") testId="chip-failing" padding="4px 10px" border-radius=6 background-color=(statusFilter == "failing" ? "accent.soft" : "bg.hover")
+                    text "Attention" font-size="0.74rem" color=(statusFilter == "failing" ? "bad" : "text.muted")
+                  row flex=1
+                  text `${shown.length} of ${tabPulls.length}` role="status" font-size="0.72rem" color="text.muted" font-variant-numeric="tabular-nums" testId="counts"
 
             // Body states: error / loading / signed-out / empty / virtualized list
             if failed(pulls) or pulls.state == "error"
@@ -658,10 +657,15 @@ component App
                       box width="20%" height=11 border-radius=4 background-color="skeleton"
             else if pulls.state == "signed_out"
               column flex=1 align-items="center" justify-content="center" gap=14 padding=24 testId="signed-out-state"
-                text "Sign in to GitHub" font-weight=600 font-size="1.05rem"
+                text "Connect GitHub" role="heading" aria-level=2 font-weight=600 font-size="1.15rem" text-align="center" testId="connect-title"
                 text pulls.note font-size="0.82rem" color="text.muted" text-align="center" testId="mode-note"
-                button press=startOAuthSignIn buttonStyle="bordered-prominent" testId="home-oauth-signin" min-height=44 padding="10px 20px"
-                  text "Sign in with GitHub"
+                if settings.clientIdConfigured
+                  button press=startOAuthSignIn buttonStyle="bordered-prominent" testId="home-oauth-signin" min-height=44 padding="10px 20px"
+                    text "Sign in with GitHub"
+                else
+                  text "Sign in with GitHub isn't set up yet" font-size="0.84rem" font-weight=600 color="wait" text-align="center" testId="connect-unconfigured"
+                  button disabled=true testId="home-oauth-signin" min-height=44 padding="10px 20px" border-radius=6 background-color="bg.hover"
+                    text "Sign in with GitHub" color="text.muted"
                 button press=openSettings buttonStyle="bordered" testId="home-open-settings" min-height=44 padding="8px 16px"
                   text "Open public PR or Settings"
             else if pulls.state == "empty" or shown.length == 0
@@ -973,23 +977,19 @@ component App
                 text (settings.viewerLogin != "" ? `Signed in as @${settings.viewerLogin}` : "Signed in with GitHub") font-size="0.82rem" flex=1 testId="oauth-status"
                 button press=startOAuthSignOut testId="oauth-signout" min-height=38 padding="6px 12px" border-radius=6 background-color="bad"
                   text "Sign out" font-size="0.78rem" font-weight=600 color="accent.fg"
-            else
-              text "Sign in via GitHub OAuth (PKCE). Token is stored only in the platform Keystore." font-size="0.74rem" color="text.muted" testId="oauth-status"
+            else if settings.clientIdConfigured
+              text "Sign in with GitHub. The session stays in the device secure store." font-size="0.74rem" color="text.muted" testId="oauth-status"
               row gap=8
                 button press=startOAuthSignIn disabled=pending(signedInMut) testId="oauth-signin" flex=1 min-height=44 padding="10px 14px" border-radius=6 background-color="accent"
                   text (pending(signedInMut) ? "Waiting for GitHub…" : "Sign in with GitHub") font-size="0.84rem" font-weight=600 color="accent.fg"
                 if pending(signedInMut)
                   button press=cancelOAuthSignIn testId="oauth-cancel" min-height=44 padding="8px 12px" border-radius=6 background-color="bg.hover"
                     text "Cancel" font-size="0.78rem" color="text.secondary"
-
-          // Data mode
-          column gap=6
-            text "Data source" font-size="0.76rem" font-weight=600 color="text.secondary"
-            row gap=6
-              button press=pickMode("fixture") testId="mode-fixture" flex=1 min-height=38 padding="6px 10px" border-radius=6 background-color=(settings.mode == "fixture" ? "accent" : "bg.hover")
-                text "Fixtures" font-size="0.78rem" font-weight=600 color=(settings.mode == "fixture" ? "accent.fg" : "text.secondary")
-              button press=pickMode("live") testId="mode-live" flex=1 min-height=38 padding="6px 10px" border-radius=6 background-color=(settings.mode == "live" ? "accent" : "bg.hover")
-                text "Live GitHub" font-size="0.78rem" font-weight=600 color=(settings.mode == "live" ? "accent.fg" : "text.secondary")
+            else
+              text "Sign in with GitHub isn't set up yet" font-size="0.82rem" font-weight=600 color="wait" testId="oauth-unconfigured"
+              text "This build has no GitHub OAuth app, so sign-in cannot start." font-size="0.74rem" color="text.muted" testId="oauth-status"
+              button disabled=true testId="oauth-signin" min-height=44 padding="10px 14px" border-radius=6 background-color="bg.hover"
+                text "Sign in with GitHub" font-size="0.84rem" font-weight=600 color="text.muted"
 
           // Open any public PR unauthenticated (live verification)
           column gap=6
@@ -1010,18 +1010,19 @@ component App
               button press=pickPalette("tokyo-night") testId="palette-tokyo" flex=1 min-height=36 padding="6px 8px" border-radius=6 background-color=(settings.palette == "tokyo-night" ? "accent.soft" : "bg.hover")
                 text "Tokyo" font-size="0.75rem" color=(settings.palette == "tokyo-night" ? "accent" : "text.secondary")
 
-          // Debug fixture states for loading / empty / error
-          column gap=6
-            text "Fixture state (debug)" font-size="0.76rem" font-weight=600 color="text.secondary"
-            row gap=6 flex-wrap="wrap"
-              button press=pickFixtureState("normal") testId="fixture-normal" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "normal" ? "accent.soft" : "bg.hover")
-                text "Normal" font-size="0.72rem" color=(settings.fixtureState == "normal" ? "accent" : "text.secondary")
-              button press=pickFixtureState("loading") testId="fixture-loading" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "loading" ? "accent.soft" : "bg.hover")
-                text "Loading" font-size="0.72rem" color=(settings.fixtureState == "loading" ? "accent" : "text.secondary")
-              button press=pickFixtureState("empty") testId="fixture-empty" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "empty" ? "accent.soft" : "bg.hover")
-                text "Empty" font-size="0.72rem" color=(settings.fixtureState == "empty" ? "accent" : "text.secondary")
-              button press=pickFixtureState("error") testId="fixture-error" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "error" ? "accent.soft" : "bg.hover")
-                text "Error" font-size="0.72rem" color=(settings.fixtureState == "error" ? "accent" : "text.secondary")
+          // Sample-data controls exist only in a debug/bench build (PR_REVIEW_FIXTURES=1).
+          if settings.fixturesEnabled
+            column gap=6
+              text "Sample data (debug)" font-size="0.76rem" font-weight=600 color="text.secondary"
+              row gap=6 flex-wrap="wrap"
+                button press=pickFixtureState("normal") testId="fixture-normal" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "normal" ? "accent.soft" : "bg.hover")
+                  text "Normal" font-size="0.72rem" color=(settings.fixtureState == "normal" ? "accent" : "text.secondary")
+                button press=pickFixtureState("loading") testId="fixture-loading" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "loading" ? "accent.soft" : "bg.hover")
+                  text "Loading" font-size="0.72rem" color=(settings.fixtureState == "loading" ? "accent" : "text.secondary")
+                button press=pickFixtureState("empty") testId="fixture-empty" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "empty" ? "accent.soft" : "bg.hover")
+                  text "Empty" font-size="0.72rem" color=(settings.fixtureState == "empty" ? "accent" : "text.secondary")
+                button press=pickFixtureState("error") testId="fixture-error" flex=1 min-height=34 padding="5px 6px" border-radius=6 background-color=(settings.fixtureState == "error" ? "accent.soft" : "bg.hover")
+                  text "Error" font-size="0.72rem" color=(settings.fixtureState == "error" ? "accent" : "text.secondary")
 
       // Toast
       if note != ""

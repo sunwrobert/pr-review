@@ -350,8 +350,8 @@ export async function dequeuePull(http: Http, token: string, repo: string, numbe
 // --- OAuth (app side) --------------------------------------------------------
 
 export const OAUTH_AUTHORIZE = 'https://github.com/login/oauth/authorize';
-export const OAUTH_CALLBACK = 'https://exact-hello-apk.sunwrobert.workers.dev/oauth/callback';
-export const OAUTH_TOKEN_URL = 'https://exact-hello-apk.sunwrobert.workers.dev/oauth/token';
+export const OAUTH_CALLBACK = 'https://pr-review.sunwrobert.workers.dev/oauth/callback';
+export const OAUTH_TOKEN_URL = 'https://pr-review.sunwrobert.workers.dev/oauth/token';
 export const APP_CALLBACK = 'prreview://oauth';
 export const OAUTH_SCOPE = 'repo read:org';
 

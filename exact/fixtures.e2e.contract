@@ -1,0 +1,165 @@
+// Sample-data end-to-end tests. Not part of the default suite: a normal install
+// is live. Run with the debug/bench flag baked in:
+//   PR_REVIEW_FIXTURES=1 bun exact.mjs test fixtures.e2e.contract --size 390x844
+
+size 390x844
+
+test "inbox shows Review requests and My open PRs tabs with counts and filters"
+  expect text "home-title" == "PR Review"
+  expect text "count-review" == "357"
+  expect text "count-authored" == "43"
+  expect tree has "row-40000"
+  tap "tab-authored"
+  expect tree has "row-40005"
+  tap "tab-review"
+  type "filter" "40002"
+  expect text "counts" == "1 of 357"
+  expect tree has "row-40002"
+  type "filter" ""
+  expect text "counts" == "357 of 357"
+  tap "chip-failing"
+  expect tree has "row-40001"
+  tap "chip-all"
+  expect tree has "row-40000"
+
+test "PR overview shows metadata, checks, reviewers, description, and jumps to files"
+  tap "tap-40000"
+  clock data
+  expect text "overview-author" == "@mira-chen"
+  expect text "overview-branch" == "mira/preserve-scroll → main"
+  expect tree has "checks-card"
+  expect tree has "reviewers-card"
+  expect tree has "desc-body"
+  tap "overview-view-files"
+  expect tree has "files-pane"
+  expect tree has "file-jump-0"
+  tap "file-jump-1"
+  expect tree has "diff"
+  expect tree has "fname-1"
+
+test "diff collapses files, toggles wrap, and navigates between files"
+  tap "tap-40000"
+  clock data
+  tap "pr-tab-diff"
+  expect tree has "diffrow-f0"
+  expect text "file-pos" == "1/4"
+  tap "toggle-wrap"
+  expect text "toggle-wrap" == "Wrap: On"
+  tap "toggle-wrap"
+  expect text "toggle-wrap" == "Wrap: Off"
+  tap "next-file"
+  expect text "file-pos" == "2/4"
+  tap "prev-file"
+  expect text "file-pos" == "1/4"
+  tap "diffrow-f0"
+  expect tree missing "diffrow-f0.c0"
+  tap "diffrow-f0"
+  expect tree has "diffrow-f0.c0"
+  tap "collapse-all"
+  expect tree missing "diffrow-f0.c0"
+  tap "expand-all"
+  expect tree has "diffrow-f0.c0"
+
+test "inline comment on a diff line attaches to review submission and shows success state"
+  tap "tap-40000"
+  clock data
+  tap "pr-tab-diff"
+  expect tree has "line-f0.2"
+  tap "line-f0.2"
+  expect tree has "inline-sheet"
+  expect tree has "inline-anchor"
+  type "inline-body" "Guard against empty stack before restoring offset"
+  tap "inline-save"
+  expect tree has "pending-comment-pc-1"
+  expect text "pending-count" == "1"
+  tap "bar-approve"
+  expect tree has "review-sheet"
+  expect text "review-pending-summary" == "1 pending inline comment will be attached"
+  type "review-body" "Clean fix, ships nicely."
+  tap "review-submit"
+  clock data
+  expect tree has "review-submitted-banner"
+  expect text "review-submitted-text" == "Approve submitted with 1 inline comment"
+  expect tree missing "pending-count"
+
+test "long-press enters multi-select, toggles rows, and runs bulk confirm"
+  tap "row-40000" contextmenu
+  expect tree has "bulk-bar"
+  expect text "bulk-count" == "1 selected"
+  tap "tap-40001"
+  expect text "bulk-count" == "2 selected"
+  tap "bulk-approve"
+  expect tree has "bulk-confirm"
+  expect text "bulk-confirm-title" == "Approve 2 pull requests?"
+  tap "bulk-confirm-go"
+  clock data
+  expect tree missing "bulk-bar"
+  expect text "rev-40000" == "✓"
+
+test "swipe right approves a PR row and swipe left dequeues it"
+  tap "row-40003" drag 100 0 from 20 30 over 200
+  clock settle
+  clock data
+  expect text "rev-40003" == "✓"
+  expect text "toast-text" == "Approved #40003"
+  tap "row-40004" drag -100 0 from 300 30 over 200
+  clock settle
+  clock data
+  expect text "toast-text" == "Dequeued #40004"
+  expect tree missing "row-40004"
+
+test "2k+ line diff and huge diff keep large files collapsed and expand on tap"
+  type "filter" "40002"
+  tap "tap-40002"
+  clock data
+  tap "pr-tab-files"
+  expect text "files-count" == "5 files"
+  tap "pr-tab-diff"
+  expect tree has "diffrow-f0.c0"
+  expect tree missing "diffrow-f4.c0"
+  tap "detail-back"
+  type "filter" "40010"
+  clock settle
+  tap "tap-40010"
+  clock settle
+  tap "pr-tab-diff"
+  clock settle
+  expect text "diff-stat-files" == "149 files"
+  expect tree has "diffrow-f0"
+
+test "debug settings expose sample-data states, theme palettes, and disabled GitHub sign-in"
+  tap "open-settings"
+  expect tree has "settings-sheet"
+  expect tree has "oauth-signin"
+  expect disabled "oauth-signin"
+  tap "palette-github"
+  clock data
+  tap "fixture-loading"
+  clock data
+  tap "settings-close"
+  expect tree has "loading-skeleton"
+  tap "open-settings"
+  tap "fixture-empty"
+  clock data
+  tap "settings-close"
+  expect tree has "empty-state"
+  expect text "empty-title" == "No review requests"
+  tap "open-settings"
+  tap "fixture-error"
+  clock data
+  tap "settings-close"
+  expect tree has "error-state"
+  expect tree has "retry"
+  tap "open-settings"
+  tap "fixture-normal"
+  clock data
+  tap "settings-close"
+  expect tree has "row-40000"
+
+test "keyboard opens a pull request and back returns to the queue"
+  type "app" key "j"
+  type "app" key "Enter"
+  clock data
+  expect tree has "detail-title"
+  tap "detail-back"
+  expect tree has "home-title"

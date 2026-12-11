@@ -35,11 +35,11 @@ function makeEnv(overrides: Partial<Env> = {}): Env {
 
 const VALID_VERIFIER = 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4';
 
-describe('APK routes (exact parity with live exact-hello-apk)', () => {
+describe('APK routes', () => {
   test('GET / and /hello.apk serve hello.apk with exact headers', async () => {
     const env = makeEnv();
     for (const path of ['/', '/hello.apk']) {
-      const res = await handleFetch(new Request(`https://exact-hello-apk.sunwrobert.workers.dev${path}`), env);
+      const res = await handleFetch(new Request(`https://pr-review.sunwrobert.workers.dev${path}`), env);
       expect(res.status).toBe(200);
       expect(res.headers.get('Content-Type')).toBe('application/vnd.android.package-archive');
       expect(res.headers.get('Content-Disposition')).toBe('attachment; filename="hello.apk"');
@@ -53,12 +53,12 @@ describe('APK routes (exact parity with live exact-hello-apk)', () => {
 
   test('GET /pr-review.apk and /pr-review-mobile.apk serve their respective R2 keys', async () => {
     const env = makeEnv();
-    const r1 = await handleFetch(new Request('https://exact-hello-apk.sunwrobert.workers.dev/pr-review.apk'), env);
+    const r1 = await handleFetch(new Request('https://pr-review.sunwrobert.workers.dev/pr-review.apk'), env);
     expect(r1.status).toBe(200);
     expect(r1.headers.get('Content-Disposition')).toBe('attachment; filename="pr-review.apk"');
     expect(new Uint8Array(await r1.arrayBuffer())).toEqual(new Uint8Array([5, 6, 7]));
 
-    const r2 = await handleFetch(new Request('https://exact-hello-apk.sunwrobert.workers.dev/pr-review-mobile.apk'), env);
+    const r2 = await handleFetch(new Request('https://pr-review.sunwrobert.workers.dev/pr-review-mobile.apk'), env);
     expect(r2.status).toBe(200);
     expect(r2.headers.get('Content-Disposition')).toBe('attachment; filename="pr-review-mobile.apk"');
     expect(r2.headers.get('Content-Length')).toBe('5');
@@ -67,7 +67,7 @@ describe('APK routes (exact parity with live exact-hello-apk)', () => {
 
   test('HEAD returns headers only with empty body', async () => {
     const res = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/pr-review-mobile.apk', { method: 'HEAD' }),
+      new Request('https://pr-review.sunwrobert.workers.dev/pr-review-mobile.apk', { method: 'HEAD' }),
       makeEnv(),
     );
     expect(res.status).toBe(200);
@@ -77,12 +77,12 @@ describe('APK routes (exact parity with live exact-hello-apk)', () => {
   });
 
   test('unknown routes and missing R2 objects return 404 Not found', async () => {
-    const r1 = await handleFetch(new Request('https://exact-hello-apk.sunwrobert.workers.dev/unknown.apk'), makeEnv());
+    const r1 = await handleFetch(new Request('https://pr-review.sunwrobert.workers.dev/unknown.apk'), makeEnv());
     expect(r1.status).toBe(404);
     expect(await r1.text()).toBe('Not found');
 
     const r2 = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/pr-review-mobile.apk'),
+      new Request('https://pr-review.sunwrobert.workers.dev/pr-review-mobile.apk'),
       makeEnv({ APK: fakeBucket({}) }),
     );
     expect(r2.status).toBe(404);
@@ -91,7 +91,7 @@ describe('APK routes (exact parity with live exact-hello-apk)', () => {
 
   test('non-GET/HEAD on APK route returns 405 with Allow: GET, HEAD', async () => {
     const res = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/pr-review.apk', { method: 'POST' }),
+      new Request('https://pr-review.sunwrobert.workers.dev/pr-review.apk', { method: 'POST' }),
       makeEnv(),
     );
     expect(res.status).toBe(405);
@@ -109,7 +109,7 @@ describe('GET /oauth/callback (redirect only, no exchange)', () => {
     }) as unknown as typeof fetch;
 
     const res = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/callback?code=gh_code_123&state=nonce_abcdef123456'),
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/callback?code=gh_code_123&state=nonce_abcdef123456'),
       makeEnv(),
       mockFetch,
     );
@@ -126,14 +126,14 @@ describe('GET /oauth/callback (redirect only, no exchange)', () => {
 
   test('rejects missing or invalid state', async () => {
     const r1 = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/callback?code=abc'),
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/callback?code=abc'),
       makeEnv(),
     );
     expect(r1.status).toBe(302);
     expect(new URL(r1.headers.get('Location')!).searchParams.get('error')).toBe('invalid_state');
 
     const r2 = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/callback?code=abc&state=short'),
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/callback?code=abc&state=short'),
       makeEnv(),
     );
     expect(r2.status).toBe(302);
@@ -143,7 +143,7 @@ describe('GET /oauth/callback (redirect only, no exchange)', () => {
   test('forwards GitHub OAuth error and handles missing code', async () => {
     const r1 = await handleFetch(
       new Request(
-        'https://exact-hello-apk.sunwrobert.workers.dev/oauth/callback?error=access_denied&error_description=User+denied&state=nonce_abcdef123456',
+        'https://pr-review.sunwrobert.workers.dev/oauth/callback?error=access_denied&error_description=User+denied&state=nonce_abcdef123456',
       ),
       makeEnv(),
     );
@@ -154,7 +154,7 @@ describe('GET /oauth/callback (redirect only, no exchange)', () => {
     expect(loc1.searchParams.get('state')).toBe('nonce_abcdef123456');
 
     const r2 = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/callback?state=nonce_abcdef123456'),
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/callback?state=nonce_abcdef123456'),
       makeEnv(),
     );
     expect(r2.status).toBe(302);
@@ -163,7 +163,7 @@ describe('GET /oauth/callback (redirect only, no exchange)', () => {
 
   test('rejects non-GET on /oauth/callback with 405 Allow: GET', async () => {
     const res = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/callback', { method: 'POST' }),
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/callback', { method: 'POST' }),
       makeEnv(),
     );
     expect(res.status).toBe(405);
@@ -185,7 +185,7 @@ describe('POST /oauth/token (PKCE code + verifier exchange)', () => {
     }) as typeof fetch;
 
     const res = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/token', {
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: 'gh_code_456', code_verifier: VALID_VERIFIER }),
@@ -201,7 +201,7 @@ describe('POST /oauth/token (PKCE code + verifier exchange)', () => {
       client_secret: 'test-client-secret',
       code: 'gh_code_456',
       code_verifier: VALID_VERIFIER,
-      redirect_uri: 'https://exact-hello-apk.sunwrobert.workers.dev/oauth/callback',
+      redirect_uri: 'https://pr-review.sunwrobert.workers.dev/oauth/callback',
     });
 
     expect(res.status).toBe(200);
@@ -212,7 +212,7 @@ describe('POST /oauth/token (PKCE code + verifier exchange)', () => {
 
   test('rejects non-POST on /oauth/token with 405 Allow: POST', async () => {
     const res = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/token', { method: 'GET' }),
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/token', { method: 'GET' }),
       makeEnv(),
     );
     expect(res.status).toBe(405);
@@ -221,7 +221,7 @@ describe('POST /oauth/token (PKCE code + verifier exchange)', () => {
 
   test('returns 400 JSON when code_verifier or code is missing or invalid', async () => {
     const r1 = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/token', {
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: 'gh_code_456' }),
@@ -233,7 +233,7 @@ describe('POST /oauth/token (PKCE code + verifier exchange)', () => {
     expect((await r1.json() as { error: string }).error).toBe('missing_code_verifier');
 
     const r2 = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/token', {
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: 'gh_code_456', code_verifier: 'too_short' }),
@@ -244,7 +244,7 @@ describe('POST /oauth/token (PKCE code + verifier exchange)', () => {
     expect((await r2.json() as { error: string }).error).toBe('missing_code_verifier');
 
     const r3 = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/token', {
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code_verifier: VALID_VERIFIER }),
@@ -263,7 +263,7 @@ describe('POST /oauth/token (PKCE code + verifier exchange)', () => {
       })) as typeof fetch;
 
     const r1 = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/token', {
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: 'expired', code_verifier: VALID_VERIFIER }),
@@ -279,7 +279,7 @@ describe('POST /oauth/token (PKCE code + verifier exchange)', () => {
     });
 
     const r2 = await handleFetch(
-      new Request('https://exact-hello-apk.sunwrobert.workers.dev/oauth/token', {
+      new Request('https://pr-review.sunwrobert.workers.dev/oauth/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: 'gh_code', code_verifier: VALID_VERIFIER }),

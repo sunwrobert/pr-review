@@ -1,7 +1,7 @@
-// ExactReview data module: fixture mode (deterministic, offline) + real live
-// GitHub REST/GraphQL mode with OAuth PKCE sign-in and Keystore-backed token
-// storage (`secret.keep github_token`). Tokens are never written to settings,
-// never logged, and never committed.
+// PR Review data module: live GitHub by default, plus fixture mode for
+// debug/bench builds (`PR_REVIEW_FIXTURES=1`). OAuth PKCE tokens stay in the
+// Keystore-backed secret store (`secret.keep github_token`). Tokens are never
+// written to settings, never logged, and never committed.
 
 import type { Answer, Result, Sources } from './app.contract.d.ts';
 import { lazyFileRows, shapeDiff, type ShapedDiff } from './diffshape.ts';
@@ -35,7 +35,7 @@ export const grants = [
   'net.fetch https://api.github.com',
   'net.fetch https://github.com',
   'net.fetch https://patch-diff.githubusercontent.com',
-  'net.fetch https://exact-hello-apk.sunwrobert.workers.dev',
+  'net.fetch https://pr-review.sunwrobert.workers.dev',
   'auth.session https://github.com',
   'auth.callback prreview://oauth',
   'secret.keep github_token',
@@ -44,10 +44,18 @@ export const grants = [
 ].join('\n');
 
 const GITHUB_CLIENT_ID = import.meta.env.PR_REVIEW_GITHUB_CLIENT_ID ?? 'Ov23liPLACEHOLDER';
+const PR_REVIEW_FIXTURES = import.meta.env.PR_REVIEW_FIXTURES ?? '';
+const PLACEHOLDER_CLIENT_ID = 'Ov23liPLACEHOLDER';
+const FIXTURES_FLAG = PR_REVIEW_FIXTURES === '1';
+const SIGN_IN_UNAVAILABLE = "Sign in with GitHub isn't set up yet";
 const TOKEN_KEY = 'github_token';
 const SETTINGS_FILE = 'app:/data/settings.json';
 const FIXTURE_NOW_MS = Date.parse('2026-09-26T12:00:00Z');
 const FIXTURE_COUNT = 400;
+
+function clientIdConfigured(): boolean {
+  return GITHUB_CLIENT_ID !== '' && GITHUB_CLIENT_ID !== PLACEHOLDER_CLIENT_ID;
+}
 
 type PullRow = Result<'loadPulls'>['pulls'][number];
 type Store = Parameters<Answer>[2];
@@ -58,29 +66,67 @@ interface Prefs {
   palette: 'default' | 'github' | 'tokyo-night';
   fixtureState: 'normal' | 'loading' | 'empty' | 'error';
   viewerLogin: string;
+  /** True only when sample data was explicitly chosen in a debug build. */
+  fixturesChosen: boolean;
 }
 
-const DEFAULT_PREFS: Prefs = {
-  mode: 'fixture',
-  palette: 'default',
-  fixtureState: 'normal',
-  viewerLogin: '',
-};
+export interface StoredPrefs {
+  mode?: string;
+  palette?: string;
+  fixtureState?: string;
+  viewerLogin?: string;
+  fixturesChosen?: boolean;
+}
+
+function paletteOf(value: string | undefined): Prefs['palette'] {
+  return value === 'github' || value === 'tokyo-night' ? value : 'default';
+}
+
+function fixtureStateOf(value: string | undefined): Prefs['fixtureState'] {
+  return value === 'loading' || value === 'empty' || value === 'error' ? value : 'normal';
+}
+
+/**
+ * Fresh installs are live. `PR_REVIEW_FIXTURES=1` forces sample data for
+ * e2e/bench without rewriting the saved choice. An old file that still says
+ * fixture from the previous default is migrated to live unless `fixturesChosen`
+ * records an explicit debug choice.
+ */
+export function resolvePrefs(raw: StoredPrefs | null, fixturesFlag: boolean): { prefs: Prefs; persist: boolean } {
+  const palette = paletteOf(raw?.palette);
+  const fixtureState = fixtureStateOf(raw?.fixtureState);
+  const viewerLogin = typeof raw?.viewerLogin === 'string' ? raw.viewerLogin : '';
+  const fixturesChosen = raw?.fixturesChosen === true;
+  if (fixturesFlag) {
+    return {
+      prefs: { mode: 'fixture', palette, fixtureState, viewerLogin, fixturesChosen },
+      persist: false,
+    };
+  }
+  if (raw?.mode === 'fixture' && !fixturesChosen) {
+    return {
+      prefs: { mode: 'live', palette, fixtureState, viewerLogin, fixturesChosen: false },
+      persist: true,
+    };
+  }
+  const mode: Prefs['mode'] = raw?.mode === 'fixture' && fixturesChosen ? 'fixture' : 'live';
+  return {
+    prefs: { mode, palette, fixtureState, viewerLogin, fixturesChosen: mode === 'fixture' && fixturesChosen },
+    persist: false,
+  };
+}
 
 async function readPrefs(storage: Storage): Promise<Prefs> {
+  let raw: StoredPrefs | null = null;
   try {
     const bytes = await storage.fs.readFile(SETTINGS_FILE);
-    const raw = JSON.parse(new TextDecoder().decode(bytes)) as Partial<Prefs>;
-    return {
-      mode: raw.mode === 'live' ? 'live' : 'fixture',
-      palette: raw.palette === 'github' || raw.palette === 'tokyo-night' ? raw.palette : 'default',
-      fixtureState: raw.fixtureState === 'loading' || raw.fixtureState === 'empty' || raw.fixtureState === 'error'
-        ? raw.fixtureState : 'normal',
-      viewerLogin: typeof raw.viewerLogin === 'string' ? raw.viewerLogin : '',
-    };
+    raw = JSON.parse(new TextDecoder().decode(bytes)) as StoredPrefs;
   } catch {
-    return { ...DEFAULT_PREFS };
+    raw = null;
   }
+  const resolved = resolvePrefs(raw, FIXTURES_FLAG);
+  if (resolved.persist) await writePrefs(storage, resolved.prefs);
+  return resolved.prefs;
 }
 
 async function writePrefs(storage: Storage, prefs: Prefs): Promise<void> {
@@ -190,24 +236,29 @@ const sources: Sources = {
       viewerLogin: signedIn ? prefs.viewerLogin : '',
       palette: prefs.palette,
       fixtureState: prefs.fixtureState,
-      clientIdConfigured: GITHUB_CLIENT_ID !== '' && GITHUB_CLIENT_ID !== 'Ov23liPLACEHOLDER',
+      clientIdConfigured: clientIdConfigured(),
+      fixturesEnabled: FIXTURES_FLAG,
     };
   },
 
-  saveSettings: async ([mode, palette, fixtureState], _store, storage) => {
+  saveSettings: async ([mode, palette, fixtureState, chosen], _store, storage) => {
     const current = await readPrefs(storage);
+    const fixturesChosen = chosen === 'chosen' ? true : current.fixturesChosen;
+    let nextMode: Prefs['mode'] = mode === 'live' ? 'live' : 'fixture';
+    if (!FIXTURES_FLAG && nextMode === 'fixture' && !fixturesChosen) nextMode = 'live';
     const next: Prefs = {
-      mode: mode === 'live' ? 'live' : 'fixture',
-      palette: palette === 'github' || palette === 'tokyo-night' ? palette : 'default',
-      fixtureState: fixtureState === 'loading' || fixtureState === 'empty' || fixtureState === 'error'
-        ? fixtureState : 'normal',
+      mode: nextMode,
+      palette: paletteOf(palette),
+      fixtureState: fixtureStateOf(fixtureState),
       viewerLogin: current.viewerLogin,
+      fixturesChosen: nextMode === 'fixture' && fixturesChosen,
     };
     await writePrefs(storage, next);
     return { ok: true, error: '', url: '' };
   },
 
   signInGitHub: async (_args, store, storage) => {
+    if (!clientIdConfigured()) return { ok: false, error: SIGN_IN_UNAVAILABLE, url: '' };
     const { state, verifier } = newOAuthState();
     const url = await authorizeUrl(GITHUB_CLIENT_ID, state, verifier);
     let callbackUrl: string;
@@ -270,7 +321,7 @@ const sources: Sources = {
           state: 'signed_out',
           reviewCount: 0,
           authoredCount: 0,
-          note: 'Sign in with GitHub in Settings to load your PRs, or open any public PR directly.',
+          note: 'Sign in to load your pull requests, or open any public PR from Settings.',
         };
       }
       const data = await inbox(liveHttp, token);

@@ -1,4 +1,4 @@
-# Benchmark: Exact app vs Rust/Tauri app
+# Benchmark: PR Review vs the desktop app
 
 Method, raw numbers, and harness for comparing the two implementations of the
 same PR-review app. Everything here is reproducible from this directory; the
@@ -180,7 +180,7 @@ also emits ~10 MB of lazily-loaded syntax-highlighting language chunks):
 ## Reproduce
 
 ```bash
-# rust frontend build + exact web build + 5 interleaved runs, results to stdout
+# desktop frontend build + web build + 5 interleaved runs, results to stdout
 bun exact.mjs web-build                 # in exact/, once (or after app edits)
 BENCH_RUNS=5 bun exact/bench/crossbench.ts   # from the repo root
 ```
@@ -188,7 +188,7 @@ BENCH_RUNS=5 bun exact/bench/crossbench.ts   # from the repo root
 `BENCH_CHROME` selects the Chromium binary (default: playwright's). Raw output
 of the run above is committed as `bench/results-web.json`.
 
-## Exact Android runtime numbers
+## Android runtime numbers
 
 Measured on the debug APK (`app-release.apk`) installed on a headless
 emulator: Android 36 x86_64 system image, KVM-accelerated CPU, **software
@@ -249,7 +249,7 @@ Honest gaps in the Android run:
 
 ## Mobile app
 
-Measured on the daily-driver mobile build (`dev.experiment.exactreview`, universal `arm64-v8a,x86_64` APK packaged with `assembleRelease` / R8 minification) running on the headless `bench36` Android emulator (`pixel_6`, Android API 36, `x86_64`, 4 vCPU, 3 GB RAM, `-gpu swiftshader_indirect`, no hardware GPU).
+Measured on the daily-driver mobile build (`dev.experiment.exactreview`, universal `arm64-v8a,x86_64` APK packaged with `assembleRelease` / R8 minification) running on the headless `bench36` Android emulator (`pixel_6`, Android API 36, `x86_64`, 4 vCPU, 3 GB RAM, `-gpu swiftshader_indirect`, no hardware GPU). A bench APK must be built with `PR_REVIEW_FIXTURES=1` so the inbox is sample data; a normal install starts on the Connect GitHub screen.
 
 ### Method
 

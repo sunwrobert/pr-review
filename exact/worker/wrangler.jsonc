@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "exact-hello-apk",
+  "name": "pr-review",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-25",
   "r2_buckets": [

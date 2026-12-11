@@ -9,16 +9,17 @@
     }
   },
   "env": [
-    "PR_REVIEW_GITHUB_CLIENT_ID"
+    "PR_REVIEW_GITHUB_CLIENT_ID",
+    "PR_REVIEW_FIXTURES"
   ],
   "$schema": ".exact/checkout/scripts/app.schema.json",
-  "name": "ExactReview",
-  "short_name": "ExactReview",
+  "name": "PR Review",
+  "short_name": "PR Review",
   "id": "dev.experiment.exactreview",
   "start_url": "/",
   "display": "standalone",
   "app": {
     "id": "dev.experiment.exactreview",
-    "name": "ExactReview"
+    "name": "PR Review"
   }
 }

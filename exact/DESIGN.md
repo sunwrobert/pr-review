@@ -1,10 +1,10 @@
-# ExactReview Mobile Design
+# PR Review Mobile Design
 
-ExactReview mirrors the desktop PR Review app (`src/styles.css`, `src/themes.ts`, `src/main.ts`, `src/commands.ts`), adapted to a 390 px phone screen with one-thumb reachability. No separate redesign — the same palette, density, status grammar, diff styling, and bulk-action model carry over directly.
+PR Review mirrors the desktop PR Review app (`src/styles.css`, `src/themes.ts`, `src/main.ts`, `src/commands.ts`), adapted to a 390 px phone screen with one-thumb reachability. No separate redesign — the same palette, density, status grammar, diff styling, and bulk-action model carry over directly.
 
 ## Ported Design Tokens (`app.forma` ← `src/styles.css`)
 
-| Desktop CSS token (`src/styles.css`) | Dark value | Light value (`src/themes.ts`) | Exact token (`app.forma`) | Usage |
+| Desktop CSS token (`src/styles.css`) | Dark value | Light value (`src/themes.ts`) | Design token (`app.forma`) | Usage |
 |---|---|---|---|---|
 | `--bg` | `#0f1011` | `#ffffff` | `bg` | Page background |
 | `--bg-elev` | `#141516` | `#fafafa` | `bg.elev` | Bars, sheets, cards, search input |

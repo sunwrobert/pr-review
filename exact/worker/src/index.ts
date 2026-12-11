@@ -120,7 +120,7 @@ async function handleOAuthToken(request: Request, env: Env, fetchImpl: typeof fe
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
-        'User-Agent': 'exact-hello-apk-oauth',
+        'User-Agent': 'pr-review-oauth',
       },
       body: JSON.stringify({
         client_id: clientId,
