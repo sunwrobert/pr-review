@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "exact-hello-apk",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-25",
+  "r2_buckets": [
+    {
+      "binding": "APK",
+      "bucket_name": "YOUR_R2_BUCKET_NAME"
+    }
+  ],
+  "vars": {
+    "GITHUB_CLIENT_ID": "YOUR_GITHUB_CLIENT_ID"
+  }
+  // Set GITHUB_CLIENT_SECRET via `wrangler secret put GITHUB_CLIENT_SECRET`
+}
