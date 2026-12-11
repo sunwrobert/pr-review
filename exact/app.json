@@ -8,6 +8,9 @@
       "web": "0"
     }
   },
+  "env": [
+    "PR_REVIEW_GITHUB_CLIENT_ID"
+  ],
   "$schema": ".exact/checkout/scripts/app.schema.json",
   "name": "ExactReview",
   "short_name": "ExactReview",
