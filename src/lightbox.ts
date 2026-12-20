@@ -34,11 +34,11 @@ function labelFor(element: Element, fallback: string): string {
 
 export function collectMedia(root: HTMLElement): MediaItem[] {
   const items: MediaItem[] = [];
-  const seen = new Set<string>();
-  const add = (item: MediaItem): void => {
-    const key = item.kind === 'svg' ? `svg:${items.length}` : item.url;
-    if (seen.has(key)) return;
-    seen.add(key);
+  const seenUrls = new Set<string>();
+  const add = (item: MediaItem, dedupe = false): void => {
+    const canonical = item.openUrl ?? item.url;
+    if (dedupe && canonical !== '' && seenUrls.has(canonical)) return;
+    if (canonical !== '') seenUrls.add(canonical);
     items.push(item);
   };
   root.querySelectorAll<HTMLElement>('img, video, a[href], .mermaid-diagram').forEach((element) => {
@@ -53,19 +53,20 @@ export function collectMedia(root: HTMLElement): MediaItem[] {
       if (element.closest('.avatar, .byline') != null || (!isHttps(element.src) && !isHydratedPrivate) || element.classList.contains('emoji')) return;
       const link = element.closest('a');
       const linked = link?.href != null ? linkKind(link.href) : null;
+      // Keep every distinct <img> in the description (e.g. byte-identical before/after screenshots hydrated to the same data: URL).
       if (linked === 'video' || linked === 'html') add({ kind: linked, url: link?.href ?? '', label: labelFor(element, 'Linked media'), source: element });
       else add({ kind: 'image', url: element.currentSrc || element.src, openUrl: originalSrc, label: labelFor(element, 'Image'), source: element });
       return;
     }
     if (element instanceof HTMLVideoElement) {
       const url = element.currentSrc || element.src || element.querySelector('source')?.src || '';
-      if (isHttps(url)) add({ kind: 'video', url, label: labelFor(element, 'Video'), source: element });
+      if (isHttps(url)) add({ kind: 'video', url, label: labelFor(element, 'Video'), source: element }, true);
       return;
     }
     if (element instanceof HTMLAnchorElement) {
       if (element.querySelector('img') != null) return;
       const kind = linkKind(element.href) ?? (GITHUB_ATTACHMENT.test(element.href) ? 'video' : null);
-      if (kind != null) add({ kind, url: element.href, label: labelFor(element, element.href.split('/').pop() ?? 'Link'), source: element });
+      if (kind != null) add({ kind, url: element.href, label: labelFor(element, element.href.split('/').pop() ?? 'Link'), source: element }, true);
     }
   });
   return items;
