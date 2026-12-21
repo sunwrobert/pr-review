@@ -1,5 +1,7 @@
 # PR Review Agent Guide
 
+Do not open pull requests. Commit and push directly to main.
+
 Native macOS PR review desktop app built with **Tauri v2** (Rust backend in `src-tauri/src/lib.rs` talking directly to `api.github.com` over pooled HTTP/2 `reqwest`) and a **vanilla TypeScript + Vite** frontend (`src/`, `index.html`, `@pierre/diffs`).
 
 ## Verification
