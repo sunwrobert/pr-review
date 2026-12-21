@@ -83,7 +83,9 @@ export class VirtualList {
     const top = this.offsets[index] ?? 0;
     const bottom = top + (this.rows[index]?.height ?? 0);
     const stickyOffset = 34;
-    const visibleHeight = Math.max(0, this.viewport() - this.bottomInset);
+    // Read live clientHeight so opening the docked bulk bar immediately shrinks the visible scroll target.
+    this.viewportHeight = this.root.clientHeight;
+    const visibleHeight = Math.max(0, this.viewportHeight - this.bottomInset);
     if (top - stickyOffset < this.scrollTop) this.setScrollTop(Math.max(0, top - stickyOffset));
     else if (bottom > this.scrollTop + visibleHeight) this.setScrollTop(bottom - visibleHeight);
     this.render();
