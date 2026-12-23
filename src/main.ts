@@ -27,6 +27,7 @@ import { Layout, type LayoutPreset } from './layout';
 import { Lightbox, collectMedia } from './lightbox';
 import { enableWindowDrag } from './window-drag';
 import { enableTooltips } from './tooltip';
+import { ContextMenu } from './context-menu';
 import { GROUP_MODE_LABELS, groupPullsBy, nextGroupMode, parseGroupMode, type GroupMode, type PullGroup } from './grouping';
 import { translateNaturalFilter } from './nl-filter';
 import { adoptImages, hydratePrivateImages, imageUrlsInHtml, preloadImages } from './image-cache';
@@ -2841,10 +2842,10 @@ function dequeueTargets(): PullRequest[] {
   return scope.filter((pull) => pull.queueEntry != null && !leaving.has(pull.id));
 }
 
-async function dequeueSelected(): Promise<void> {
-  const targets = dequeueTargets();
+async function dequeueSelected(target?: PullRequest): Promise<void> {
+  const targets = target != null ? (target.queueEntry != null && !leaving.has(target.id) ? [target] : []) : dequeueTargets();
   if (targets.length === 0) {
-    toast(state.checkedIds.size > 0 ? 'None of the selected PRs are in a merge queue' : 'This PR is not in a merge queue');
+    toast(target == null && state.checkedIds.size > 0 ? 'None of the selected PRs are in a merge queue' : 'This PR is not in a merge queue');
     return;
   }
   const results = await Promise.allSettled(targets.map(async (pull) => {
@@ -2871,6 +2872,7 @@ async function runMerge(pull: PullRequest, isQueued: boolean): Promise<string | 
       toast(`#${pull.number} merge is still running on GitHub…`);
     } else {
       markLeaving(pull, 'Merged');
+      if (state.checkedIds.has(pull.id)) setChecked([pull.id], false);
       // A direct merge updates the repo's base branch, so sibling PRs' cached mergeability is now stale.
       for (const sibling of state.pulls) {
         if (sibling.id !== pull.id && sibling.repository.nameWithOwner === pull.repository.nameWithOwner) {
@@ -3008,14 +3010,15 @@ async function bulkApprove(): Promise<void> {
   void refresh(state.kind);
 }
 
-async function approveSelected(): Promise<void> {
-  const pull = selectedPull();
-  if (pull == null || dom.approve.disabled) return;
+async function approveSelected(target?: PullRequest): Promise<void> {
+  const pull = target ?? selectedPull();
+  if (pull == null || (target == null && dom.approve.disabled)) return;
   if (isOwnPull(pull)) {
     toast('You can’t approve your own pull request', true);
     return;
   }
-  dom.approve.disabled = true;
+  const isCurrent = selectedPull()?.id === pull.id;
+  if (isCurrent) dom.approve.disabled = true;
   try {
     await approvePull(pull);
     toast(`Approved #${pull.number}`);
@@ -3023,7 +3026,7 @@ async function approveSelected(): Promise<void> {
   } catch (error) {
     toast(`Approve #${pull.number} failed: ${errorMessage(error)}`, true);
   } finally {
-    dom.approve.disabled = isOwnPull(pull);
+    if (selectedPull()?.id === pull.id) dom.approve.disabled = isOwnPull(pull);
   }
 }
 
@@ -3035,10 +3038,11 @@ function confirmMerge(pull: PullRequest, method: MergeMethod): Promise<boolean> 
   return new Promise((resolve) => dom.confirm.addEventListener('close', () => resolve(dom.confirm.returnValue === 'ok'), { once: true }));
 }
 
-async function mergeSelected(): Promise<void> {
-  if (selectedPull()?.queueEntry != null) return dequeueSelected();
-  const pull = selectedPull();
-  if (pull == null || dom.merge.disabled || leaving.has(pull.id)) return;
+async function mergeSelected(target?: PullRequest): Promise<void> {
+  const pull = target ?? selectedPull();
+  if (pull?.queueEntry != null) return dequeueSelected(pull);
+  const isDisabled = pull == null || pull.isDraft || pull.mergeable === 'CONFLICTING' || leaving.has(pull.id) || (target == null && dom.merge.disabled);
+  if (isDisabled) return;
   const isQueued = await usesMergeQueue(pull, queueBase(pull));
   if (!isQueued && isOnParentBranch(pull)) {
     toast(`#${pull.number} is stacked on ${pull.baseRefName}: ${queueBase(pull)} has no merge queue, so merge the bottom of the stack first`, true);
@@ -3061,8 +3065,8 @@ function closeTargets(): PullRequest[] {
 
 let closingPulls: PullRequest[] = [];
 
-function openCloseDialog(): void {
-  closingPulls = closeTargets();
+function openCloseDialog(targets?: PullRequest[]): void {
+  closingPulls = (targets ?? closeTargets()).filter((pull) => !leaving.has(pull.id));
   if (closingPulls.length === 0) return;
   const [only] = closingPulls;
   const count = closingPulls.length;
@@ -3093,7 +3097,9 @@ async function confirmClose(): Promise<void> {
   const comment = dom.closeComment.value.trim();
   closingPulls = [];
   dom.closeDialog.close();
-  if (pulls.some((pull) => state.checkedIds.has(pull.id))) clearChecked();
+  // Only uncheck the PRs actually being closed, so closing one PR via right-click keeps the rest of your bulk selection intact.
+  const checkedClosed = pulls.map((pull) => pull.id).filter((id) => state.checkedIds.has(id));
+  if (checkedClosed.length > 0) setChecked(checkedClosed, false);
   const failures: string[] = [];
   const work = [...pulls];
   const worker = async (): Promise<void> => {
@@ -3538,8 +3544,8 @@ async function syncDevinButton(pull: PullRequest): Promise<void> {
   messageButton.dataset.tip = url == null ? 'No Devin session linked on this PR' : 'Message Devin session  ⇧D';
 }
 
-async function openDevinSession(): Promise<void> {
-  const pull = selectedPull();
+async function openDevinSession(target?: PullRequest): Promise<void> {
+  const pull = target ?? selectedPull();
   if (pull == null) return;
   const url = await findDevinSession(pull);
   if (url == null) {
@@ -3552,8 +3558,8 @@ async function openDevinSession(): Promise<void> {
   );
 }
 
-function openSelectedOnGitHub(): void {
-  const pull = selectedPull();
+function openSelectedOnGitHub(target?: PullRequest): void {
+  const pull = target ?? selectedPull();
   if (pull == null) return;
   void openInBrowser(pull.url).then(
     () => toast(`Opened #${pull.number} on GitHub`),
@@ -3662,8 +3668,8 @@ function showCommentDialog(pull: PullRequest, mode: CommentMode): void {
   dom.commentBody.setSelectionRange(dom.commentBody.value.length, dom.commentBody.value.length);
 }
 
-function openCommentDialog(): void {
-  const pull = selectedPull();
+function openCommentDialog(target?: PullRequest): void {
+  const pull = target ?? selectedPull();
   if (pull != null) showCommentDialog(pull, { kind: 'github' });
 }
 
@@ -3671,21 +3677,24 @@ function devinSessionId(url: string): string | null {
   return /\/sessions\/([0-9a-f]{16,64})/i.exec(url)?.[1] ?? null;
 }
 
-async function openDevinMessageDialog(): Promise<void> {
-  const checked = checkedPulls().filter((target) => !leaving.has(target.id));
-  if (checked.length > 1) {
-    showCommentDialog(checked[0]!, { kind: 'devin-bulk', pulls: checked });
-    return;
+async function openDevinMessageDialog(target?: PullRequest): Promise<void> {
+  if (target == null) {
+    const checked = checkedPulls().filter((candidate) => !leaving.has(candidate.id));
+    if (checked.length > 1) {
+      showCommentDialog(checked[0]!, { kind: 'devin-bulk', pulls: checked });
+      return;
+    }
+    target = checked[0] ?? selectedPull();
   }
-  const pull = checked[0] ?? selectedPull();
-  if (pull == null) return;
+  const pull = target;
+  if (pull == null || leaving.has(pull.id)) return;
   const url = await findDevinSession(pull);
   const sessionId = url == null ? null : devinSessionId(url);
   if (sessionId == null) {
     toast(`No Devin session linked on #${pull.number}`, true);
     return;
   }
-  if (selectedPull()?.id === pull.id || state.checkedIds.has(pull.id)) showCommentDialog(pull, { kind: 'devin', sessionId });
+  showCommentDialog(pull, { kind: 'devin', sessionId });
 }
 
 function closeCommentDialog(): void {
@@ -3753,12 +3762,12 @@ function setFixButtonBusy(pull: PullRequest, isBusy: boolean): void {
   if (button != null && selectedPull()?.id === pull.id) button.disabled = isBusy;
 }
 
-async function fixWithDevin(): Promise<void> {
-  if (state.checkedIds.size > 0) {
+async function fixWithDevin(target?: PullRequest): Promise<void> {
+  if (target == null && state.checkedIds.size > 0) {
     await bulkFixWithDevin();
     return;
   }
-  const pull = selectedPull();
+  const pull = target ?? selectedPull();
   const message = pull == null ? null : devinFixMessage(pull);
   if (pull == null || message == null || fixingWithDevin.has(pull.id)) return;
   setFixButtonBusy(pull, true);
@@ -3851,7 +3860,7 @@ dom.commentDialog.addEventListener('cancel', (event) => {
 });
 dom.commentSend.addEventListener('click', () => void submitComment());
 element('comment-cancel').addEventListener('click', closeCommentDialog);
-element('comment-button').addEventListener('click', openCommentDialog);
+element('comment-button').addEventListener('click', () => openCommentDialog());
 element('threads-button').addEventListener('click', () => void resolveAllOpenThreads());
 element('open-devin').addEventListener('click', () => void openDevinSession());
 element('message-devin').addEventListener('click', () => void openDevinMessageDialog());
@@ -4048,6 +4057,96 @@ dom.list.addEventListener('pointerleave', () => {
   window.clearTimeout(hoverPrefetchTimer);
 });
 
+const contextMenu = new ContextMenu();
+
+dom.list.addEventListener('contextmenu', (event) => {
+  const row = (event.target as HTMLElement).closest<HTMLElement>('li[data-id]');
+  const rowId = row?.dataset.id;
+  if (rowId == null) return;
+  const pull = pullById(rowId);
+  if (pull == null) return;
+  event.preventDefault();
+  const isLeaving = leaving.has(pull.id);
+  const isChecked = state.checkedIds.has(pull.id);
+  const isQueued = pull.queueEntry != null;
+  const canMerge = !isLeaving && (isQueued || (!pull.isDraft && pull.mergeable !== 'CONFLICTING'));
+  const fixMessage = devinFixMessage(pull);
+  contextMenu.open({
+    x: event.clientX,
+    y: event.clientY,
+    header: `#${pull.number} · ${pull.title}`,
+    items: [
+      {
+        label: isChecked ? `Uncheck #${pull.number}` : `Check #${pull.number}`,
+        icon: icon('check'),
+        run: () => toggleChecked(pull.id, false),
+      },
+      { kind: 'separator' },
+      {
+        label: isQueued ? `Remove #${pull.number} from merge queue` : `Merge #${pull.number}`,
+        icon: icon('merge'),
+        disabled: !canMerge,
+        run: () => void mergeSelected(pull),
+      },
+      {
+        label: `Approve #${pull.number}`,
+        icon: icon('check'),
+        disabled: isLeaving || isOwnPull(pull),
+        run: () => void approveSelected(pull),
+      },
+      {
+        label: `Comment on #${pull.number}…`,
+        icon: icon('comment'),
+        disabled: isLeaving,
+        run: () => openCommentDialog(pull),
+      },
+      {
+        label: `Close #${pull.number}…`,
+        icon: icon('circleX'),
+        tone: 'danger',
+        disabled: isLeaving,
+        run: () => openCloseDialog([pull]),
+      },
+      { kind: 'separator' },
+      {
+        label: `Fix #${pull.number} with Devin`,
+        icon: icon('sparkles'),
+        disabled: isLeaving || fixMessage == null || fixingWithDevin.has(pull.id),
+        run: () => void fixWithDevin(pull),
+      },
+      {
+        label: `Message #${pull.number}’s Devin session…`,
+        icon: icon('send'),
+        disabled: isLeaving,
+        run: () => void openDevinMessageDialog(pull),
+      },
+      {
+        label: `Open #${pull.number}’s Devin session`,
+        icon: DEVIN_LOGO,
+        run: () => void openDevinSession(pull),
+      },
+      { kind: 'separator' },
+      {
+        label: `Open #${pull.number} on GitHub`,
+        icon: icon('github'),
+        run: () => openSelectedOnGitHub(pull),
+      },
+      {
+        label: 'Copy link',
+        run: () => copyText(pull.url, 'link'),
+      },
+      {
+        label: 'Copy markdown link',
+        run: () => copyText(`[${pull.title}](${pull.url})`, 'link'),
+      },
+      {
+        label: 'Copy branch name',
+        run: () => copyText(pull.headRefName, 'branch'),
+      },
+    ],
+  });
+});
+
 dom.list.addEventListener('click', (event) => {
   const target = event.target as HTMLElement;
   const selectAll = target.closest<HTMLElement>('[data-group-select]');
@@ -4122,7 +4221,7 @@ window.addEventListener('mouseup', (event) => {
 });
 syncNavButtons();
 element('open-help').addEventListener('click', openHelp);
-element('open-github').addEventListener('click', openSelectedOnGitHub);
+element('open-github').addEventListener('click', () => openSelectedOnGitHub());
 element('refresh-button').addEventListener('click', manualRefresh);
 element('refresh-status').addEventListener('click', () => {
   if (lastRefreshError.has(state.kind) || inFlight.has(state.kind)) void reconnectAndRefresh('Reconnecting');
@@ -4187,8 +4286,8 @@ element('bulk-all').addEventListener('click', selectAllVisible);
 element('bulk-copy').addEventListener('click', copyPullLinks);
 dom.bulkApprove.addEventListener('click', () => void bulkApprove());
 dom.bulkMerge.addEventListener('click', () => void bulkMerge());
-dom.bulkClose.addEventListener('click', openCloseDialog);
-dom.closePull.addEventListener('click', openCloseDialog);
+dom.bulkClose.addEventListener('click', () => openCloseDialog());
+dom.closePull.addEventListener('click', () => openCloseDialog());
 dom.closeConfirm.addEventListener('click', () => void confirmClose());
 element('close-cancel').addEventListener('click', () => dom.closeDialog.close());
 // ↵ confirms like the merge dialogs; ⇧↵ adds a line to the optional comment.

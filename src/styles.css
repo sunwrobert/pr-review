@@ -458,6 +458,20 @@ img { -webkit-user-drag: none; }
 #tooltip .tip-or { color: #9a9ea6; margin: 0 3px; }
 :root[data-theme=light] #tooltip { background: #1d1e21; border-color: #1d1e21; }
 
+#context-menu { position: fixed; inset: auto; margin: 0; z-index: 220; min-width: 210px; max-width: 290px; padding: 5px; border-radius: 9px; background: var(--toast-bg); border: 1px solid var(--border); color: var(--text); box-shadow: 0 12px 36px rgb(0 0 0 / .35); font-size: 12.5px; }
+#context-menu:not(:popover-open) { display: none; }
+#context-menu .ctx-header { padding: 4px 8px 6px; font-size: 11px; font-weight: 600; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--border-soft); margin-bottom: 4px; }
+#context-menu .ctx-sep { height: 1px; background: var(--border-soft); margin: 4px 2px; }
+#context-menu .ctx-item { width: 100%; display: flex; align-items: center; gap: 8px; padding: 5px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; text-align: left; cursor: default; }
+#context-menu .ctx-item:hover:not(:disabled), #context-menu .ctx-item.active:not(:disabled) { background: var(--bg-hover); }
+#context-menu .ctx-item:disabled { opacity: .42; cursor: not-allowed; }
+#context-menu .ctx-item.danger { color: var(--bad); }
+#context-menu .ctx-item.danger:hover:not(:disabled), #context-menu .ctx-item.danger.active:not(:disabled) { background: color-mix(in srgb, var(--bad) 12%, transparent); }
+#context-menu .ctx-icon { display: inline-flex; align-items: center; width: 14px; height: 14px; color: var(--text-3); flex: none; }
+#context-menu .ctx-item.danger .ctx-icon { color: var(--bad); }
+#context-menu .ctx-icon .ico, #context-menu .ctx-icon svg { width: 14px; height: 14px; }
+#context-menu .ctx-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 #pr-list li.group-row { display: flex !important; grid-template-columns: none !important; align-items: center; gap: 6px; height: 34px !important; padding: 0 12px 0 8px !important; background: var(--bg-elev); border-bottom: 1px solid var(--border-soft); position: sticky; top: 0; z-index: 2; cursor: pointer; content-visibility: visible !important; contain-intrinsic-size: none; }
 #pr-list li.group-row:hover { background: var(--bg-hover); }
 #pr-list li.group-row .caret { transform: rotate(90deg); transition: transform .12s; color: var(--text-4); width: 10px; }
