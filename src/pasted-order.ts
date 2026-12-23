@@ -10,6 +10,7 @@ export interface PastedOrder {
  * A `#` after a dot, slash or other punctuation (`page.md#2`, `https://x.dev/#12`) is an anchor, not a PR.
  */
 const PR_REFERENCE = /(?:\/pull\/|(?:^|[^\w./#-])(?:[\w.-]+\/)?[\w-]*#)(\d{1,7})\b/g;
+const PR_URL_REFERENCE = /\/pull\/(\d{1,7})\b/g;
 const HEADING = /^(?!\s*[-*•]|\s*\d+[.)]\s)(.{2,80}?)\s*$/;
 
 const DEPENDENCY_WORDS = /\b(?:stacked on|base(?: for)?|depends on|after|blocked by|its base|see)\b/i;
@@ -22,20 +23,47 @@ function isPrList(line: string): boolean {
   return !DEPENDENCY_WORDS.test(between) && /^[\s#\d,;/&+]*(?:(?:and|plus|or)\s+#\d+[\s,;]*)*/i.test(between.replace(/\b(?:and|plus|or)\b/gi, ','));
 }
 
+/** Converts pasted HTML (e.g. rendered links copied from Slack/Notion/chat) into line-oriented text preserving headings and `/pull/` URLs. */
+export function extractTextFromHtml(html: string): string {
+  return html
+    .replace(/<a\b[^>]*?\bhref=["'](https?:\/\/[^"']*\/pull\/\d+[^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi, '$2 $1')
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|br)\s*>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/[ \t]+\n/g, '\n');
+}
+
+/** Picks the best clipboard payload for PR extraction: plain text normally, or HTML when links only exist in `<a href>` tags. */
+export function selectPasteSource(plain: string, html?: string): string {
+  const trimmedPlain = plain.trim();
+  if (trimmedPlain.startsWith('<') && trimmedPlain.includes('/pull/')) return extractTextFromHtml(trimmedPlain);
+  if (parsePastedOrder(plain).numbers.length > 0) return plain;
+  if (html != null && html.includes('/pull/')) return extractTextFromHtml(html);
+  return plain;
+}
+
 /** Pulls PR numbers out of free-form text in the order they first appear, remembering the nearest heading above each. */
 export function parsePastedOrder(text: string): PastedOrder {
+  const normalized = text.trimStart().startsWith('<') && text.includes('/pull/') ? extractTextFromHtml(text) : text;
   const numbers: number[] = [];
   const seen = new Set<number>();
   const headings = new Map<number, string>();
   let heading = '';
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of normalized.split(/\r?\n/)) {
     const matches = [...line.matchAll(PR_REFERENCE)].map((match) => Number(match[1]));
     if (matches.length === 0) {
       const candidate = HEADING.exec(line.trim())?.[1];
-      if (candidate != null && candidate !== '') heading = candidate.replace(/[:：]\s*$/, '');
+      if (candidate != null && candidate !== '') heading = candidate.replace(/^#+\s*/, '').replace(/[:：]\s*$/, '');
       continue;
     }
-    const listed = isPrList(line) ? matches : [matches[0] as number];
+    // When a bullet mentions an inline `#123` dependency AND ends with a `/pull/456` URL, prefer the explicit `/pull/` URL.
+    const urlMatches = [...line.matchAll(PR_URL_REFERENCE)].map((match) => Number(match[1]));
+    const listed = isPrList(line) ? matches : [urlMatches[0] ?? (matches[0] as number)];
     for (const number of listed) {
       if (seen.has(number)) continue;
       seen.add(number);
@@ -46,7 +74,6 @@ export function parsePastedOrder(text: string): PastedOrder {
   return { numbers, headings };
 }
 
-/** Puts pasted PRs first in pasted order; everything else keeps its existing order after them. */
 /** Only the pasted PRs, in pasted order; everything else is hidden until the order is cleared. */
 export function applyPastedOrder(pulls: readonly PullRequest[], order: PastedOrder): PullRequest[] {
   const rank = new Map(order.numbers.map((number, index) => [number, index]));

@@ -334,3 +334,7 @@ export function mergePull(pull: PullRequest, method: MergeMethod, queued: boolea
 export function openInBrowser(url: string): Promise<void> {
   return invoke<void>('open_in_browser', { url });
 }
+
+export function readClipboard(): Promise<string> {
+  return invoke<string>('read_clipboard');
+}

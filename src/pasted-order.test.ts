@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import fc from 'fast-check';
 import type { PullRequest } from './github';
-import { applyPastedOrder, parsePastedOrder, parsePullReference } from './pasted-order';
+import { applyPastedOrder, parsePastedOrder, parsePullReference, selectPasteSource } from './pasted-order';
 
 const SAMPLE = `Merge Now (33)
 All approved, clean, required checks green, no open threads.
@@ -81,5 +81,25 @@ describe('parsePullReference', () => {
 
   test('text without a PR is null', () => {
     expect(parsePullReference('hello world', 'o/r')).toBeNull();
+  });
+
+  test('prefers explicit /pull/ URLs over inline #mentions on the same line, strips markdown heading hashes, and handles rich-text HTML links', () => {
+    const pasted = `# StyleX queue order (34 PRs, squash)
+
+1. fix(web): restore startups warning colors: https://github.com/OpenRouterTeam/openrouter-web/pull/81631
+2. fix(presets): restore balanced detail headings: https://github.com/OpenRouterTeam/openrouter-web/pull/81782
+
+## Left out
+
+- Color token check: conflicts once #81631 is squashed, so it needs an update after that lands. https://github.com/OpenRouterTeam/openrouter-web/pull/81756`;
+    const order = parsePastedOrder(pasted);
+    expect(order.numbers).toEqual([81631, 81782, 81756]);
+    expect(order.headings.get(81631)).toBe('StyleX queue order (34 PRs, squash)');
+    expect(order.headings.get(81756)).toBe('Left out');
+
+    const html = '<h2>Wave 1</h2><ul><li><a href="https://github.com/OpenRouterTeam/openrouter-web/pull/81631">fix colors</a></li><li><a href="https://github.com/OpenRouterTeam/openrouter-web/pull/81782">fix headings</a></li></ul>';
+    const fromHtml = parsePastedOrder(selectPasteSource('Wave 1\nfix colors\nfix headings', html));
+    expect(fromHtml.numbers).toEqual([81631, 81782]);
+    expect(fromHtml.headings.get(81631)).toBe('Wave 1');
   });
 });

@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::OnceLock;
+use tauri::Manager;
 use tokio::process::Command;
 
 /// Everything a list row needs. Used where a handful of PRs are fetched by number or branch.
@@ -2087,6 +2088,56 @@ fn http_client() -> &'static reqwest::Client {
     })
 }
 
+/// Decodes AppleScript's `«data HTML3C6120...»` hex payload into UTF-8 HTML for rich-text clipboard links.
+fn decode_applescript_html_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("«data HTML")?.strip_suffix('»')?;
+    if hex.len() < 2 || hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let pair_str = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(pair_str, 16).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn looks_like_pr_text(text: &str) -> bool {
+    text.contains("/pull/") || text.as_bytes().windows(2).any(|w| w[0] == b'#' && w[1].is_ascii_digit())
+}
+
+/// Reads the system clipboard natively (macOS `pbpaste`, with rich-text HTML fallback when links have no plain-text URLs)
+/// so `⌘V` and `⇧O` work reliably in WKWebView even when focus isn't inside an editable input.
+#[tauri::command]
+async fn read_clipboard() -> Result<String, String> {
+    let plain = match Command::new("/usr/bin/pbpaste").output().await {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => return Err(format!("pbpaste exited {}", out.status)),
+        Err(error) => return Err(error.to_string()),
+    };
+    if looks_like_pr_text(&plain) || !plain.trim().is_empty() && !plain.contains('\n') {
+        return Ok(plain);
+    }
+    // If multi-line plain text has no PR URLs/numbers (e.g. rich-text hyperlinks copied from Slack/Notion/chat),
+    // inspect the HTML pasteboard so `<a href=".../pull/123">` links still paste cleanly.
+    if let Ok(out) = Command::new("/usr/bin/osascript")
+        .args(["-e", "try", "-e", "the clipboard as «class HTML»", "-e", "end try"])
+        .output()
+        .await
+    {
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if let Some(html) = decode_applescript_html_hex(&raw) {
+                if html.contains("/pull/") {
+                    return Ok(html);
+                }
+            }
+        }
+    }
+    Ok(plain)
+}
+
 #[tauri::command]
 async fn open_in_browser(url: String) -> Result<(), String> {
     let is_safe = url.starts_with("https://")
@@ -2130,7 +2181,45 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![queue, pull, pull_details, pull_excerpts, stack_neighbors, viewer, comment, message_devin, threads, dequeue, set_thread_resolved, reply_to_thread, merge_queue, merge_states, merge_status_poll, failing_checks, conversation, body, diff, github_image, approve, merge, close, open_in_browser, review_context, readiness_available, readiness, extractions, group_files, reset_connections])
+        .menu(|app| {
+            use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem, SubmenuBuilder};
+            let app_menu = SubmenuBuilder::new(app, "PR Review")
+                .about(None)
+                .separator()
+                .services()
+                .separator()
+                .hide()
+                .hide_others()
+                .show_all()
+                .separator()
+                .quit()
+                .build()?;
+            let paste_item = MenuItem::with_id(app, "paste", "Paste", true, Some("CmdOrCtrl+V"))?;
+            let edit_menu = SubmenuBuilder::new(app, "Edit")
+                .undo()
+                .redo()
+                .separator()
+                .cut()
+                .copy()
+                .item(&paste_item)
+                .item(&PredefinedMenuItem::select_all(app, None)?)
+                .build()?;
+            let window_menu = SubmenuBuilder::new(app, "Window")
+                .minimize()
+                .maximize()
+                .separator()
+                .close_window()
+                .build()?;
+            MenuBuilder::new(app).items(&[&app_menu, &edit_menu, &window_menu]).build()
+        })
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == "paste" {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.eval("window.dispatchEvent(new CustomEvent('pr-review-paste'))");
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![queue, pull, pull_details, pull_excerpts, stack_neighbors, viewer, comment, message_devin, threads, dequeue, set_thread_resolved, reply_to_thread, merge_queue, merge_states, merge_status_poll, failing_checks, conversation, body, diff, github_image, approve, merge, close, open_in_browser, read_clipboard, review_context, readiness_available, readiness, extractions, group_files, reset_connections])
         .run(tauri::generate_context!())
         .expect("error while running PR Review");
 }
@@ -2138,7 +2227,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_graphql_error, encode_base64, etag_store, extract_body_excerpt, extract_devin_org_id, fold_check_nodes, github_error_detail, graphql_errors_only, image_mime_for_path, normalize_review_decision, parse_devin_credentials, parse_github_file_url, parse_last_page, parse_required_check_rules, partition_for_hydration, summarize_checks, CachedPullDetail, DevinCredentials, GithubError, LatestCheck};
+    use super::{classify_graphql_error, decode_applescript_html_hex, encode_base64, etag_store, extract_body_excerpt, extract_devin_org_id, fold_check_nodes, github_error_detail, graphql_errors_only, image_mime_for_path, normalize_review_decision, parse_devin_credentials, parse_github_file_url, parse_last_page, parse_required_check_rules, partition_for_hydration, summarize_checks, CachedPullDetail, DevinCredentials, GithubError, LatestCheck};
 
     /// Talks to the real GitHub API with gh's token: `cargo test -- --ignored live_github --nocapture`.
     #[tokio::test]
@@ -2322,6 +2411,8 @@ mod tests {
         });
         normalize_review_decision(&mut none);
         assert!(none["reviewDecision"].is_null());
+        assert_eq!(decode_applescript_html_hex("«data HTML3C613E68693C2F613E»").as_deref(), Some("<a>hi</a>"));
+        assert_eq!(decode_applescript_html_hex("not html"), None);
     }
 
     #[tokio::test]

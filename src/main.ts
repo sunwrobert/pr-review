@@ -5,14 +5,14 @@ import { collectStack, findStacks, orderByStacks, type StackSlot } from './stack
 import { StableOrder } from './stable-order';
 import { forgetThreads, loadThreads, replyToThread, setThreadResolved, type ReviewThread } from './threads';
 import { findInDiff, findInDom, type FindHit } from './find-in-pr';
-import { applyPastedOrder, parsePastedOrder, parsePullReference, type PastedOrder } from './pasted-order';
+import { applyPastedOrder, parsePastedOrder, parsePullReference, selectPasteSource, type PastedOrder } from './pasted-order';
 import { kbdHtml, watchKbdGlyphs } from './kbd-glyphs';
 import { animateDialogCancel, flash, glideScrollBy, glideScrollTo, setVisibleWithMotion } from './motion';
 import { buildAgentPrompt, isConflicted, isFailing, isTriageCandidate, needsAttention, prStatus, TRIAGE_META, TRIAGE_ORDER, triageReasons, type TriageReason } from './status';
 import { applyThemeColors, SYSTEM_THEME_ID, THEMES, themeById, type AppTheme } from './themes';
 import { ThemePicker } from './theme-picker';
 import './styles.css';
-import { approvePull, dequeuePull, closePull, commentOnPull, messageDevinSession, fetchViewerLogin, resetConnections, usesMergeQueue, fetchBodyExcerpts, fetchDiff, fetchMergeStates, fetchPull, fetchQueue, fetchStackNeighbors, pollMergeStatuses, type MergeState, type MergeStateUpdate, type PullExcerptRow, mergePull, openInBrowser, type MergeMethod, type PullRequest, type QueueKind } from './github';
+import { approvePull, dequeuePull, closePull, commentOnPull, messageDevinSession, fetchViewerLogin, resetConnections, usesMergeQueue, fetchBodyExcerpts, fetchDiff, fetchMergeStates, fetchPull, fetchQueue, fetchStackNeighbors, pollMergeStatuses, type MergeState, type MergeStateUpdate, type PullExcerptRow, mergePull, openInBrowser, readClipboard, type MergeMethod, type PullRequest, type QueueKind } from './github';
 import { evaluateLocalMatch, evaluateMatch, highlightTitleHtml, parseFilterQuery, passesHardConstraints, type FilterQuery, type MatchEvaluation } from './filter-query';
 import { diffCacheKey, invalidatePullDetails, loadPullDetails } from './pull-details';
 import { GroupedReview } from './grouped-review';
@@ -2463,17 +2463,33 @@ function renderPastedChip(): void {
   chip.querySelector('.pasted-count')!.textContent = `${matched}/${pastedOrder.numbers.length}`;
 }
 
+function isPastedPullPayload(text: string): boolean {
+  const order = parsePastedOrder(text);
+  if (order.numbers.length >= 2) return true;
+  return order.numbers.length === 1 && /github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/i.test(text);
+}
+
 function applyPastedText(text: string): boolean {
   const order = parsePastedOrder(text);
   if (order.numbers.length === 1) {
     const reference = parsePullReference(text, mostCommonRepo());
     if (reference == null) return false;
+    clearFilterInput();
     void showPastedStack(reference.repo, reference.number);
     return true;
   }
   if (order.numbers.length < 2) return false;
+  clearFilterInput();
   setPastedOrder(order);
   if (pastedOrder == null) return true;
+  if (state.smartFilter !== 'all' && visiblePulls().length === 0) {
+    state.smartFilter = 'all';
+    localStorage.setItem('smartFilter', 'all');
+    renderList();
+    selectPasted(order);
+    const first = visiblePulls()[0];
+    if (first != null) void select(first);
+  }
   const matched = state.pulls.filter((pull) => order.numbers.includes(pull.number)).length;
   const missing = order.numbers.length - matched;
   toast(`Showing and selected your list · ${matched} PR${matched === 1 ? '' : 's'}${missing > 0 ? ` · ${missing} not in this view (other view or closed)` : ''} · Esc to deselect, Esc again to show every PR`);
@@ -2507,11 +2523,68 @@ async function showPastedStack(repo: string, number: number): Promise<void> {
   }
 }
 
+async function readSystemClipboard(): Promise<string> {
+  try {
+    return await readClipboard();
+  } catch {
+    return navigator.clipboard.readText();
+  }
+}
+
+function insertTextIntoEditable(target: HTMLElement, text: string): void {
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+    const normalized = target instanceof HTMLInputElement ? text.replace(/\r?\n/g, ' ') : text;
+    target.focus();
+    const inserted = typeof document.execCommand === 'function' && document.execCommand('insertText', false, normalized);
+    if (!inserted) {
+      const start = target.selectionStart ?? target.value.length;
+      const end = target.selectionEnd ?? target.value.length;
+      target.setRangeText(normalized, start, end, 'end');
+      target.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return;
+  }
+  if (target.isContentEditable && typeof document.execCommand === 'function') {
+    document.execCommand('insertText', false, text);
+  }
+}
+
+async function handleAppPaste(): Promise<void> {
+  const active = document.activeElement;
+  let text = '';
+  try {
+    text = await readSystemClipboard();
+  } catch {
+    toast('Clipboard unavailable', true);
+    return;
+  }
+  if (active === dom.filter && isPastedPullPayload(text)) {
+    dom.filter.blur();
+    applyPastedText(text);
+    return;
+  }
+  if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || (active instanceof HTMLElement && active.isContentEditable)) {
+    insertTextIntoEditable(active, text);
+    return;
+  }
+  if (!applyPastedText(text)) toast('No PR numbers found on the clipboard', true);
+}
+
+window.addEventListener('pr-review-paste', () => void handleAppPaste());
+
 document.addEventListener('paste', (event) => {
   const target = event.target;
+  const plain = event.clipboardData?.getData('text/plain') ?? '';
+  const html = event.clipboardData?.getData('text/html') ?? '';
+  const payload = selectPasteSource(plain, html);
+  if (target === dom.filter && isPastedPullPayload(payload)) {
+    event.preventDefault();
+    dom.filter.blur();
+    applyPastedText(payload);
+    return;
+  }
   if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || (target instanceof HTMLElement && target.isContentEditable)) return;
-  const text = event.clipboardData?.getData('text/plain') ?? '';
-  if (applyPastedText(text)) event.preventDefault();
+  if (applyPastedText(payload)) event.preventDefault();
 });
 
 function switchKind(kind: QueueKind, restoreId: string | null = null): void {
@@ -3914,7 +3987,7 @@ const COMMANDS: Command[] = [
   { id: 'smart-tested', section: 'Filter', title: 'Show end-to-end tested', aliases: 'e2e verified qa proof screenshots recording', keys: ['⌥5'], run: () => setSmartFilter('tested') },
   { id: 'smart-threads', section: 'Filter', title: 'Show PRs with open review threads', aliases: 'unresolved comments threads feedback', keys: ['⌥6'], run: () => setSmartFilter('threads') },
   { id: 'smart-attention', section: 'Filter', title: 'Show PRs that need attention', aliases: 'unapproved conflicts failing blocked red yellow triage', keys: ['⌥4'], run: () => setSmartFilter('attention') },
-  { id: 'paste-order', section: 'Filter', title: 'Show only a pasted list of PRs (just ⌘V anywhere outside a text box)', aliases: 'paste order ranking priority report clipboard', keys: ['⇧o'], run: () => void navigator.clipboard.readText().then((text) => applyPastedText(text) || toast('No PR numbers found on the clipboard', true), () => toast('Press ⌘V to paste your list', true)) },
+  { id: 'paste-order', section: 'Filter', title: 'Show only a pasted list of PRs (just ⌘V anywhere)', aliases: 'paste order ranking priority report clipboard', keys: ['⇧o'], run: () => void readSystemClipboard().then((text) => applyPastedText(text) || toast('No PR numbers found on the clipboard', true), () => toast('Press ⌘V to paste your list', true)) },
   { id: 'paste-order-clear', section: 'Filter', title: 'Clear pasted list (show every PR again)', aliases: 'reset sort pasted order', keys: ['⌥⌫', 'esc'], run: () => { setPastedOrder(null); toast('Showing every PR again'); }, isEnabled: () => pastedOrder != null && state.checkedIds.size === 0 },
   { id: 'filter-clear', section: 'Filter', title: 'Clear text filter', aliases: 'reset search filter', keys: ['esc'], run: clearFilterInput, isEnabled: () => state.filter.trim() !== '' && state.checkedIds.size === 0 && pastedOrder == null },
   { id: 'group', section: 'Filter', title: 'Cycle grouping (Repo / Area / Status / Off)', aliases: 'cluster effort category batch group repo area status', keys: ['⇧t'], run: toggleGrouping },
